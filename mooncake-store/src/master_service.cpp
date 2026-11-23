@@ -905,9 +905,9 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     }
 
     if (dfs_config.UsesKvClient()) {
-        // KVClient has no snapshot/oplog restore path, so reject the
-        // combination at startup instead of letting a later restore fail
-        // silently.
+        // KVClient has no snapshot/oplog restore path, and the recovery gates
+        // below stay KVCS-only, so reject the combination at startup instead of
+        // letting a later restore fail silently.
         if (recovery_enabled) {
             LOG(ERROR) << "KVClient DFS cannot be enabled with snapshot or "
                           "oplog recovery because metadata restoration is not "
@@ -3511,6 +3511,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
+                // Recovery stays KVCS-only: kvclient with oplog is rejected at
+                // startup, so a kvclient run never reaches this path.
                 if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
@@ -3794,6 +3796,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
+    // kvclient does not support metadata recovery; starting it with oplog is
+    // rejected at startup, so this gate stays KVCS-only.
     if (enable_dfs_ && !use_kvcs_) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
@@ -4082,6 +4086,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
+                    // Recovery stays KVCS-only: kvclient with oplog is rejected
+                    // at startup, so a kvclient run never reaches this path.
                     if (!use_kvcs_ ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
@@ -6427,7 +6433,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        use_kvcs_;
+                                        (use_kvcs_ || use_kvclient_);
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -6444,8 +6450,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
-                   r.is_dfs_replica() && r.id() == *expected_replica_id;
+            return (use_kvcs_ || use_kvclient_) &&
+                   expected_replica_id != nullptr && r.is_dfs_replica() &&
+                   r.id() == *expected_replica_id;
         }
         return false;
     };
