@@ -3907,8 +3907,8 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // Provider-owned stores have no key listing or conditional bulk delete yet.
-    // Removing only Master metadata would skip provider cleanup.
+    // Provider-owned stores have no key listing or conditional bulk delete
+    // yet. Removing only Master metadata would skip provider cleanup.
     if (dfs_storage_backend_ && (dfs_storage_backend_->UsesKvcs() ||
                                  dfs_storage_backend_->UsesKvClient()))
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
