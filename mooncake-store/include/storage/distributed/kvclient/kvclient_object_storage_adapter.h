@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "kv_client.h"
@@ -47,18 +46,17 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
     const char* GetName() const override { return kKvClientAdapterName; }
 
    private:
+    enum class OpKind { kDelete, kStore, kLoad, kExist };
+
     struct Completion {
-        bool terminal = false;
         std::vector<kv::Status> entryStatus;
     };
 
-    kv::BinaryKey MakeCacheKey(std::string_view logical_key) const;
     Completion waitForCompletion(kv::TaskId task_id, size_t entry_count);
-    // Store entries share the SDK's entry decoder with loads, so the codes that
-    // mean "object missing" on a read mean "store failed" on a write. Callers
-    // must state the direction; the parameter deliberately has no default, so a
-    // new write site cannot silently inherit the read mapping.
-    static ErrorCode ToErrorCode(const kv::Status& status, bool is_write);
+    // LOAD and BATCH_STORE share the SDK's entry decoder: a missing entry is a
+    // cache miss on a read and a failed write on a store, so the mapping needs
+    // the operation kind.
+    static ErrorCode ToErrorCode(const kv::Status& status, OpKind op);
     // Registers one host range with the SDK; the returned handle stays valid
     // until it is passed to UnregisterBuffers.
     tl::expected<uint64_t, ErrorCode> RegisterBuffers(void* ptr, size_t size);

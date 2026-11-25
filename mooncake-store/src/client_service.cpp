@@ -1684,7 +1684,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 
     if (err != ErrorCode::OK) {
         if (err == ErrorCode::OBJECT_NOT_FOUND) {
-            ReconcileMissingKvcsReplica(object_key, query_result, replica);
+            ReconcileMissingKvReplica(object_key, query_result, replica);
         }
         LOG(ERROR) << "transfer_read_failed key=" << object_key;
         return tl::unexpected(err);
@@ -2009,9 +2009,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     }
                     results[index] = tl::unexpected(dfs_results[i].error());
                     if (dfs_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                        ReconcileMissingKvcsReplica(request.key,
-                                                    query_results[index],
-                                                    dfs_read_replicas[i]);
+                        ReconcileMissingKvReplica(request.key,
+                                                  query_results[index],
+                                                  dfs_read_replicas[i]);
                     }
                     continue;
                 }
@@ -3904,8 +3904,8 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // Provider-owned stores have no key listing or conditional bulk delete
-    // yet. Removing only Master metadata would skip provider cleanup.
+    // Provider-owned stores have no key listing or conditional bulk delete yet.
+    // Removing only Master metadata would skip provider cleanup.
     if (dfs_storage_backend_ && (dfs_storage_backend_->UsesKvcs() ||
                                  dfs_storage_backend_->UsesKvClient()))
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
@@ -5520,15 +5520,15 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
     return ErrorCode::OK;
 }
 
-void Client::ReconcileMissingKvcsReplica(
+void Client::ReconcileMissingKvReplica(
     const std::string& key, const QueryResult& query_result,
     const Replica::Descriptor& replica_descriptor) {
-    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs() ||
+    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesObjectStorage() ||
         !replica_descriptor.is_dfs_replica()) {
         return;
     }
     if (!query_result.resolved_tenant_id.has_value()) {
-        LOG(WARNING) << "Cannot reconcile missing KVCS replica without "
+        LOG(WARNING) << "Cannot reconcile missing object replica without "
                         "resolved tenant, key="
                      << key;
         return;
@@ -5538,12 +5538,13 @@ void Client::ReconcileMissingKvcsReplica(
         key, *query_result.resolved_tenant_id, ReplicaType::DFS,
         replica_descriptor.id);
     if (!evicted) {
-        LOG(WARNING) << "Failed to reconcile missing KVCS replica, key=" << key
-                     << ", replica_id=" << replica_descriptor.id
+        LOG(WARNING) << "Failed to reconcile missing object replica, key="
+                     << key << ", replica_id=" << replica_descriptor.id
                      << ", error=" << toString(evicted.error());
     } else if (!*evicted) {
-        VLOG(1) << "KVCS replica was replaced before miss reconciliation, key="
-                << key << ", replica_id=" << replica_descriptor.id;
+        VLOG(1)
+            << "Object replica was replaced before miss reconciliation, key="
+            << key << ", replica_id=" << replica_descriptor.id;
     }
 }
 

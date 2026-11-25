@@ -506,7 +506,7 @@ if(MOONCAKE_KVCLIENT_SDK_FOUND)
   add_store_test(kvclient_object_storage_adapter_test
                  kvclient_object_storage_adapter_test.cpp)
   target_link_libraries(kvclient_object_storage_adapter_test
-                        PRIVATE Mooncake::kvclient Mooncake::xxhash)
+                        PRIVATE Mooncake::kvclient)
 endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)

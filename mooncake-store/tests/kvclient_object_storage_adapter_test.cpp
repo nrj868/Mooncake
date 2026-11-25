@@ -11,12 +11,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <xxhash.h>
 
 namespace mooncake {
 namespace {
-
-constexpr uint64_t kHashSeed = 5381;
 
 kv::Status Injected(kv::StatusCode code) {
     return kv::Status::Error(code, "injected");
@@ -171,17 +168,7 @@ void RequireInitialized(const Harness& harness) {
     ASSERT_TRUE(harness.initialized) << "adapter Init() must succeed";
 }
 
-kv::BinaryKey ExpectedKey(std::string_view logical_key) {
-    uint64_t hash = XXH64(logical_key.data(), logical_key.size(), kHashSeed);
-    if (hash == 0) hash = kHashSeed;
-    kv::BinaryKey key{};
-    for (size_t i = 0; i < sizeof(hash); ++i) {
-        key[i] = static_cast<std::byte>(hash >> (8 * i));
-    }
-    return key;
-}
-
-TEST(KvClientAdapterTest, MakeCacheKeyIsStableAndLittleEndian) {
+TEST(KvClientAdapterTest, DeleteSendsStringKeys) {
     Harness h;
     RequireInitialized(h);
     const std::vector<std::string> keys{"alpha", "alpha"};
@@ -189,16 +176,11 @@ TEST(KvClientAdapterTest, MakeCacheKeyIsStableAndLittleEndian) {
     ASSERT_EQ(deleted.size(), 2u);
     ASSERT_EQ(h.fake->delete_keys_.size(), 2u);
 
-    const uint64_t hash = XXH64("alpha", 5, kHashSeed);
-    const auto expected = ExpectedKey("alpha");
+    // Logical keys reach the SDK as strings for its resolver to encode.
     for (const auto& captured : h.fake->delete_keys_) {
-        const auto* binary = captured.TryGetBinaryKey();
-        ASSERT_NE(binary, nullptr);
-        // The same logical key always encodes identically.
-        EXPECT_EQ(*binary, expected);
-        // Explicit little-endian packing: low byte first.
-        EXPECT_EQ(static_cast<uint8_t>((*binary)[0]), hash & 0xFF);
-        EXPECT_EQ(static_cast<uint8_t>((*binary)[7]), (hash >> 56) & 0xFF);
+        const auto* logical = captured.TryGetStringKey();
+        ASSERT_NE(logical, nullptr);
+        EXPECT_EQ(*logical, "alpha");
     }
 }
 
@@ -553,7 +535,9 @@ TEST(KvClientAdapterTest, ExistsErrors) {
     h.fake->entry_status_ = {Injected(kv::StatusCode::IO_ERROR)};
     auto entry_failed = h.adapter->Exists("key");
     ASSERT_FALSE(entry_failed);
-    EXPECT_EQ(entry_failed.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    // IO_ERROR is the SDK's unknown-result fallback, so it maps to an internal
+    // error rather than a retryable service outage.
+    EXPECT_EQ(entry_failed.error(), ErrorCode::INTERNAL_ERROR);
 }
 
 TEST(KvClientAdapterTest, SingleEntryReadUsesBatchPath) {
