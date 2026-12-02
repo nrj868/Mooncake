@@ -85,6 +85,18 @@ class DistributedStorageBackend : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> Init() override;
 
+    tl::expected<void, ErrorCode> RegisterObjectMemory(void* ptr, size_t size,
+                                                       bool permanent = false) {
+        if (!object_storage_adapter_)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        return object_storage_adapter_->RegisterMemory(ptr, size, permanent);
+    }
+    tl::expected<void, ErrorCode> UnregisterObjectMemory(void* ptr) {
+        if (!object_storage_adapter_)
+            return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        return object_storage_adapter_->UnregisterMemory(ptr);
+    }
+
     tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::function<ErrorCode(const std::vector<std::string>& keys,

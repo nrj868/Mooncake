@@ -1,5 +1,6 @@
 #include "storage/distributed/kvclient/kvclient_object_storage_adapter.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 
 #include <glog/logging.h>
 
+#include "device/accelerator_registry.h"
 #include "storage/distributed/kvclient/kvclient_adapter_factory.h"
 
 namespace mooncake {
@@ -37,7 +39,23 @@ KvClientObjectStorageAdapter::KvClientObjectStorageAdapter(
     : config_(std::move(config)), kv_client_(std::move(client)) {}
 
 KvClientObjectStorageAdapter::~KvClientObjectStorageAdapter() {
-    if (kv_client_) kv_client_->Shutdown();
+    if (!kv_client_) return;
+    std::vector<Region> regions;
+    {
+        std::lock_guard lock(regions_mutex_);
+        regions = std::move(regions_);
+    }
+    std::vector<kv::MRHandle> handles;
+    handles.reserve(regions.size());
+    for (const auto& region : regions) handles.push_back(region.handle);
+    if (!handles.empty()) {
+        const auto status = kv_client_->UnregisterRegions(handles);
+        if (!status.ok()) {
+            LOG(WARNING) << "KVClient region unregister failed, handles="
+                         << handles.size() << ", error=" << status.message;
+        }
+    }
+    kv_client_->Shutdown();
 }
 
 tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::Init() {
@@ -75,13 +93,9 @@ tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::Init() {
     return {};
 }
 
-ErrorCode KvClientObjectStorageAdapter::ToErrorCode(const kv::Status& status,
-                                                    OpKind op) {
+ErrorCode KvClientObjectStorageAdapter::ToErrorCode(const kv::Status& status) {
     using kv::StatusCode;
     switch (status.code) {
-        case StatusCode::OK:
-            return ErrorCode::OK;
-
         case StatusCode::TIMEOUT:
         case StatusCode::CQE_IO_TIMEOUT:
             return ErrorCode::RPC_TIMEOUT;
@@ -89,54 +103,56 @@ ErrorCode KvClientObjectStorageAdapter::ToErrorCode(const kv::Status& status,
         case StatusCode::CANCELED:
             return ErrorCode::TASK_CANCELED;
 
-        // NOT_FOUND is a route/view error, not a missing object. Mapping it to
-        // OBJECT_NOT_FOUND would make the read path evict a live DFS replica.
+        // The SDK's own "refresh the view and retry" set. NOT_FOUND is a route
+        // error, not a missing object: mapping it to OBJECT_NOT_FOUND would
+        // make the read path evict a live DFS replica.
         case StatusCode::NOT_FOUND:
         case StatusCode::NOT_INITIALIZED:
         case StatusCode::CONNECTION_ERROR:
         case StatusCode::BUFFER_NOT_REGISTERED:
-        case StatusCode::CQE_WRITE_FAULT:
-        case StatusCode::CQE_UNRECOVERED_READ_ERROR:
+        case StatusCode::RESOURCE_BUSY:
+        case StatusCode::CQE_RESOURCE_BUSY:
             return ErrorCode::DFS_SERVICE_UNAVAILABLE;
 
-        case StatusCode::ENTRY_DELETE_FAILED:
-            return op == OpKind::kDelete ? ErrorCode::DFS_SERVICE_UNAVAILABLE
-                                         : ErrorCode::INTERNAL_ERROR;
+        // The only code that means the device ran out of room for a new key.
+        case StatusCode::CQE_OUT_OF_CREATE_SIZE:
+            return ErrorCode::NO_AVAILABLE_HANDLE;
 
+        case StatusCode::CQE_WRITE_FAULT:
+            return ErrorCode::DFS_SERVICE_UNAVAILABLE;
+
+        case StatusCode::CQE_UNRECOVERED_READ_ERROR:
+            return ErrorCode::FILE_READ_FAIL;
+
+        // A failed delete or a retryable store/load entry error.
+        case StatusCode::ENTRY_DELETE_FAILED:
         case StatusCode::ENTRY_RETRY_ADVISED:
-            return (op == OpKind::kStore || op == OpKind::kLoad)
-                       ? ErrorCode::DFS_SERVICE_UNAVAILABLE
-                       : ErrorCode::INTERNAL_ERROR;
+            return ErrorCode::DFS_SERVICE_UNAVAILABLE;
 
         case StatusCode::ENTRY_NO_RETRY_ADVISED:
             return ErrorCode::INTERNAL_ERROR;
 
-        // LOAD and BATCH_STORE share one decoder: a missing entry is a cache
-        // miss on read and a failed write on store.
         case StatusCode::ENTRY_KEY_NOT_FOUND:
         case StatusCode::ENTRY_DATA_NOT_EXIST:
-            if (op == OpKind::kLoad) return ErrorCode::OBJECT_NOT_FOUND;
-            if (op == OpKind::kStore) return ErrorCode::FILE_WRITE_FAIL;
-            return ErrorCode::INTERNAL_ERROR;
-
         case StatusCode::CQE_KEY_NOT_EXIST:
-            if (op == OpKind::kLoad) return ErrorCode::OBJECT_NOT_FOUND;
-            return ErrorCode::INTERNAL_ERROR;
+            return ErrorCode::OBJECT_NOT_FOUND;
 
         case StatusCode::INVALID_ARGUMENT:
             return ErrorCode::INVALID_PARAMS;
 
-        case StatusCode::RESOURCE_BUSY:
-        case StatusCode::CQE_RESOURCE_BUSY:
-        case StatusCode::CQE_OUT_OF_CREATE_SIZE:
-            return ErrorCode::NO_AVAILABLE_HANDLE;
-
-        // Remaining codes cannot be produced for these operations, or are
-        // protocol anomalies: ENTRY_KEY_EXIST/ENTRY_KEY_NOT_EXIST are consumed
-        // by Exists, IO_ERROR is the unknown-result fallback, and
-        // CQE_INTERNAL_ERROR, CQE_INVALID_COMMAND_OPCODE,
-        // CQE_INVALID_FIELD_IN_COMMAND, CQE_KEY_ALREADY_EXISTED and
-        // CQE_CHECK_RESULT_BUFFER are not valid outcomes here.
+        // Protocol anomalies and the SDK's unknown-result fallbacks: none are
+        // retryable, so none may look like a service outage.
+        case StatusCode::IO_ERROR:
+        case StatusCode::INTERNAL_ERROR:
+        case StatusCode::UNSUPPORTED:
+        case StatusCode::BUFFER_NOT_SUPPORTED:
+        case StatusCode::CQE_INTERNAL_ERROR:
+        case StatusCode::CQE_INVALID_COMMAND_OPCODE:
+        case StatusCode::CQE_INVALID_FIELD_IN_COMMAND:
+        case StatusCode::CQE_CHECK_RESULT_BUFFER:
+        // The device may refuse an overwrite and upsert behaviour is
+        // unconfirmed, so a store that may not have landed must fail loudly.
+        case StatusCode::CQE_KEY_ALREADY_EXISTED:
         default:
             return ErrorCode::INTERNAL_ERROR;
     }
@@ -169,33 +185,75 @@ KvClientObjectStorageAdapter::waitForCompletion(kv::TaskId task_id,
     return completion;
 }
 
-tl::expected<uint64_t, ErrorCode> KvClientObjectStorageAdapter::RegisterBuffers(
-    void* ptr, size_t size) {
-    if (ptr == nullptr || size == 0) {
+tl::expected<kv::MRHandle, ErrorCode> KvClientObjectStorageAdapter::FindHandle(
+    void* ptr, size_t size) const {
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard lock(regions_mutex_);
+    for (const auto& region : regions_) {
+        const auto offset = addr - region.base;
+        if (offset <= region.size && size <= region.size - offset) {
+            return region.handle;
+        }
+    }
+    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+}
+
+tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::RegisterMemory(
+    void* ptr, size_t size, bool permanent) {
+    if (!kv_client_ || ptr == nullptr || size == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (device::GetAcceleratorRegistry()
+            .RuntimeAccelerators()
+            .FindDeviceForPointer(ptr) != nullptr) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
     std::vector<kv::MemoryRegion> regions{
         {kv::MemoryType::HOST, reinterpret_cast<uint64_t>(ptr), size, -1, -1}};
     std::vector<kv::RegisteredMemory> registered;
     const auto status = kv_client_->RegisterRegions(regions, registered);
-    if (!status.ok() || registered.size() != 1) {
+    // An empty view returns OK with zero registrations, so the count and the
+    // handle must both be checked.
+    if (!status.ok() || registered.size() != 1 ||
+        registered[0].handle == kv::kInvalidMRHandle) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
-    return registered[0].handle;
+    std::lock_guard lock(regions_mutex_);
+    regions_.push_back({addr, size, registered[0].handle, permanent});
+    return {};
 }
 
-void KvClientObjectStorageAdapter::UnregisterBuffers(
-    const std::vector<uint64_t>& handles) {
-    if (handles.empty()) return;
-    // One batched call: the SDK skips invalid and unknown handles itself, and
-    // batching avoids taking its memory lock once per handle. A failed
-    // unregister is only logged; the SDK keeps those registrations alive and
-    // there is no handle left to retry them with.
-    const auto status = kv_client_->UnregisterRegions(handles);
-    if (!status.ok()) {
-        LOG(WARNING) << "KVClient buffer unregister failed, handles="
-                     << handles.size() << ", error=" << status.message;
+tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::UnregisterMemory(
+    void* ptr) {
+    if (!kv_client_ || ptr == nullptr) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    kv::MRHandle handle = kv::kInvalidMRHandle;
+    {
+        std::lock_guard lock(regions_mutex_);
+        auto it = std::find_if(
+            regions_.begin(), regions_.end(), [ptr](const Region& region) {
+                return !region.permanent &&
+                       region.base == reinterpret_cast<uintptr_t>(ptr);
+            });
+        if (it == regions_.end()) return {};
+        handle = it->handle;
+    }
+    const auto status = kv_client_->UnregisterRegions({handle});
+    if (!status.ok()) {
+        // The region stays recorded so a retry can still reach the handle; the
+        // caller must not free or remap the buffer while the SDK maps it.
+        LOG(ERROR) << "KVClient region unregister failed, ptr=" << ptr
+                   << ", error=" << status.message;
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    }
+    std::lock_guard lock(regions_mutex_);
+    auto it = std::find_if(
+        regions_.begin(), regions_.end(),
+        [handle](const Region& region) { return region.handle == handle; });
+    if (it != regions_.end()) regions_.erase(it);
+    return {};
 }
 
 tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::Delete(
@@ -223,8 +281,7 @@ ObjectStorageIoResults KvClientObjectStorageAdapter::DeleteBatch(
 
     kv::TaskId task_id = kv::kInvalidTaskId;
     const auto submit = kv_client_->DeleteAsync(cache_keys, task_id);
-    if (!submit.ok())
-        return Errors<void>(keys.size(), ToErrorCode(submit, OpKind::kDelete));
+    if (!submit.ok()) return Errors<void>(keys.size(), ToErrorCode(submit));
 
     const auto completion = waitForCompletion(task_id, cache_keys.size());
     ObjectStorageIoResults results(keys.size());
@@ -235,7 +292,7 @@ ObjectStorageIoResults KvClientObjectStorageAdapter::DeleteBatch(
         results[i] =
             (status.ok() || status.code == kv::StatusCode::CQE_KEY_NOT_EXIST)
                 ? tl::expected<void, ErrorCode>{}
-                : tl::make_unexpected(ToErrorCode(status, OpKind::kDelete));
+                : tl::make_unexpected(ToErrorCode(status));
     }
     return results;
 }
@@ -264,104 +321,95 @@ KvClientObjectStorageAdapter::PutBatch(
         return results;
     }
 
-    std::vector<uint64_t> handles;
-    handles.reserve(requests.size());
-    // Registered handles must be released even when the batch unwinds.
-    try {
-        std::set<std::string> seen;  // Same-batch duplicate keys are only a
-                                     // write concern.
-        std::vector<kv::KVBuffer> entries;
-        std::vector<size_t> indices;
-        entries.reserve(requests.size());
-        indices.reserve(requests.size());
-        for (size_t i = 0; i < requests.size(); ++i) {
-            if (requests[i].logical_key.empty() || requests[i].iov == nullptr ||
-                requests[i].iovcnt <= 0) {
-                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            const std::string& logical_key = requests[i].logical_key;
-            if (seen.find(logical_key) != seen.end()) {
-                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            // Sum here: an empty segment or a wrapped total would register
-            // and submit the wrong range. The SDK reads one contiguous range
-            // per entry, so every segment must also physically follow the
-            // previous one; the running total doubles as that offset. Address
-            // arithmetic uses integers because comparing pointers from
-            // different allocations is undefined.
-            const auto base =
-                reinterpret_cast<uintptr_t>(requests[i].iov[0].iov_base);
-            size_t total = 0;
-            bool valid = true;
-            for (int j = 0; j < requests[i].iovcnt; ++j) {
-                const auto& segment = requests[i].iov[j];
-                if (segment.iov_base == nullptr || segment.iov_len == 0 ||
-                    segment.iov_len >
-                        std::numeric_limits<size_t>::max() - total) {
-                    valid = false;
-                    break;
-                }
-                if (reinterpret_cast<uintptr_t>(segment.iov_base) !=
-                    base + total) {
-                    valid = false;
-                    break;
-                }
-                total += segment.iov_len;
-            }
-            if (!valid || total == 0) {
-                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            auto handle = RegisterBuffers(requests[i].iov[0].iov_base, total);
-            if (!handle) {
-                results[i] = tl::make_unexpected(handle.error());
-                continue;
-            }
-            // Record the handle first so a throwing allocation below still
-            // releases it; only a fully accepted request claims its key.
-            handles.push_back(*handle);
-            seen.insert(logical_key);
-
-            kv::KVBuffer entry;
-            entry.key = kv::CacheKey::FromString(logical_key);
-            entry.buffer.region = {
-                kv::MemoryType::HOST,
-                reinterpret_cast<uint64_t>(requests[i].iov[0].iov_base), total,
-                -1, -1};
-            entry.buffer.handle = *handle;
-            entry.offset = 0;
-            entry.mrKey = std::nullopt;  // SDK resolves it from the handle.
-            entries.push_back(std::move(entry));
-            indices.push_back(i);
+    const auto to_error = [](const kv::Status& status) {
+        switch (status.code) {
+            case kv::StatusCode::CQE_WRITE_FAULT:
+            case kv::StatusCode::ENTRY_KEY_NOT_FOUND:
+            case kv::StatusCode::ENTRY_DATA_NOT_EXIST:
+                return ErrorCode::FILE_WRITE_FAIL;
+            default:
+                return ToErrorCode(status);
         }
+    };
 
-        if (!entries.empty()) {
-            kv::TaskId task_id = kv::kInvalidTaskId;
-            const auto submit = kv_client_->StoreAsync(entries, task_id);
-            if (!submit.ok()) {
-                for (size_t index : indices) {
-                    results[index] =
-                        tl::make_unexpected(ToErrorCode(submit, OpKind::kStore));
-                }
-            } else {
-                const auto completion =
-                    waitForCompletion(task_id, entries.size());
-                for (size_t j = 0; j < entries.size(); ++j) {
-                    const auto& status = completion.entryStatus[j];
-                    results[indices[j]] =
-                        status.ok() ? tl::expected<void, ErrorCode>{}
-                                    : tl::make_unexpected(
-                                          ToErrorCode(status, OpKind::kStore));
-                }
-            }
+    std::set<std::string> seen;
+    std::vector<kv::KVBuffer> entries;
+    std::vector<size_t> indices;
+    entries.reserve(requests.size());
+    indices.reserve(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (requests[i].logical_key.empty() || requests[i].iov == nullptr ||
+            requests[i].iovcnt <= 0) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
         }
-    } catch (...) {
-        UnregisterBuffers(handles);
-        throw;
+        const std::string& logical_key = requests[i].logical_key;
+        if (seen.find(logical_key) != seen.end()) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        // The SDK reads one contiguous range per entry, so every segment must
+        // physically follow the previous one; the running total doubles as that
+        // offset. Address arithmetic uses integers because comparing pointers
+        // from different allocations is undefined.
+        const auto base =
+            reinterpret_cast<uintptr_t>(requests[i].iov[0].iov_base);
+        size_t total = 0;
+        bool valid = true;
+        for (int j = 0; j < requests[i].iovcnt; ++j) {
+            const auto& segment = requests[i].iov[j];
+            if (segment.iov_base == nullptr || segment.iov_len == 0 ||
+                segment.iov_len > std::numeric_limits<size_t>::max() - total) {
+                valid = false;
+                break;
+            }
+            if (reinterpret_cast<uintptr_t>(segment.iov_base) != base + total) {
+                valid = false;
+                break;
+            }
+            total += segment.iov_len;
+        }
+        if (!valid || total == 0) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        auto handle = FindHandle(requests[i].iov[0].iov_base, total);
+        if (!handle) {
+            results[i] = tl::make_unexpected(handle.error());
+            continue;
+        }
+        seen.insert(logical_key);
+
+        kv::KVBuffer entry;
+        entry.key = kv::CacheKey::FromString(logical_key);
+        entry.buffer.region = {
+            kv::MemoryType::HOST,
+            reinterpret_cast<uint64_t>(requests[i].iov[0].iov_base), total, -1,
+            -1};
+        entry.buffer.handle = *handle;
+        entry.offset = 0;
+        entry.mrKey = std::nullopt;
+        entries.push_back(std::move(entry));
+        indices.push_back(i);
     }
-    UnregisterBuffers(handles);
+
+    if (!entries.empty()) {
+        kv::TaskId task_id = kv::kInvalidTaskId;
+        const auto submit = kv_client_->StoreAsync(entries, task_id);
+        if (!submit.ok()) {
+            for (size_t index : indices) {
+                results[index] = tl::make_unexpected(to_error(submit));
+            }
+        } else {
+            const auto completion = waitForCompletion(task_id, entries.size());
+            for (size_t j = 0; j < entries.size(); ++j) {
+                const auto& status = completion.entryStatus[j];
+                results[indices[j]] =
+                    status.ok() ? tl::expected<void, ErrorCode>{}
+                                : tl::make_unexpected(to_error(status));
+            }
+        }
+    }
     return results;
 }
 
@@ -383,75 +431,55 @@ KvClientObjectStorageAdapter::GetBatch(
         return results;
     }
 
-    std::vector<uint64_t> handles;
-    handles.reserve(requests.size());
-    // Registered handles must be released even when the batch unwinds.
-    try {
-        std::vector<kv::KVBuffer> entries;
-        std::vector<size_t> indices;
-        entries.reserve(requests.size());
-        indices.reserve(requests.size());
-        for (size_t i = 0; i < requests.size(); ++i) {
-            if (requests[i].logical_key.empty() ||
-                requests[i].buffer == nullptr || requests[i].size == 0) {
-                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
-            // The whole target range is registered; the SDK writes the object
-            // straight into it.
-            auto handle = RegisterBuffers(requests[i].buffer, requests[i].size);
-            if (!handle) {
-                results[i] = tl::make_unexpected(handle.error());
-                continue;
-            }
-            // Record the handle first so a throwing allocation below still
-            // releases it.
-            handles.push_back(*handle);
-
-            kv::KVBuffer entry;
-            entry.key = kv::CacheKey::FromString(requests[i].logical_key);
-            entry.buffer.region = {
-                kv::MemoryType::HOST,
-                reinterpret_cast<uint64_t>(requests[i].buffer),
-                requests[i].size, -1, -1};
-            entry.buffer.handle = *handle;
-            entry.offset = 0;
-            entry.mrKey = std::nullopt;  // SDK resolves it from the handle.
-            entries.push_back(std::move(entry));
-            indices.push_back(i);
+    std::vector<kv::KVBuffer> entries;
+    std::vector<size_t> indices;
+    entries.reserve(requests.size());
+    indices.reserve(requests.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        if (requests[i].logical_key.empty() || requests[i].buffer == nullptr ||
+            requests[i].size == 0) {
+            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+        auto handle = FindHandle(requests[i].buffer, requests[i].size);
+        if (!handle) {
+            results[i] = tl::make_unexpected(handle.error());
+            continue;
         }
 
-        if (!entries.empty()) {
-            kv::TaskId task_id = kv::kInvalidTaskId;
-            const auto submit = kv_client_->LoadAsync(entries, task_id);
-            if (!submit.ok()) {
-                for (size_t index : indices) {
-                    results[index] =
-                        tl::make_unexpected(ToErrorCode(submit, OpKind::kLoad));
-                }
-            } else {
-                const auto completion =
-                    waitForCompletion(task_id, entries.size());
-                for (size_t j = 0; j < entries.size(); ++j) {
-                    const auto& status = completion.entryStatus[j];
-                    const size_t index = indices[j];
-                    // Report the requested length: the SDK exposes no
-                    // transferred byte count, so a truncated read cannot be
-                    // detected here and is left to checksum verification above.
-                    results[index] =
-                        status.ok()
-                            ? tl::expected<size_t, ErrorCode>{
-                                  requests[index].size}
-                            : tl::make_unexpected(
-                                  ToErrorCode(status, OpKind::kLoad));
-                }
-            }
-        }
-    } catch (...) {
-        UnregisterBuffers(handles);
-        throw;
+        kv::KVBuffer entry;
+        entry.key = kv::CacheKey::FromString(requests[i].logical_key);
+        entry.buffer.region = {kv::MemoryType::HOST,
+                               reinterpret_cast<uint64_t>(requests[i].buffer),
+                               requests[i].size, -1, -1};
+        entry.buffer.handle = *handle;
+        entry.offset = 0;
+        entry.mrKey = std::nullopt;
+        entries.push_back(std::move(entry));
+        indices.push_back(i);
     }
-    UnregisterBuffers(handles);
+
+    if (!entries.empty()) {
+        kv::TaskId task_id = kv::kInvalidTaskId;
+        const auto submit = kv_client_->LoadAsync(entries, task_id);
+        if (!submit.ok()) {
+            for (size_t index : indices) {
+                results[index] = tl::make_unexpected(ToErrorCode(submit));
+            }
+        } else {
+            const auto completion = waitForCompletion(task_id, entries.size());
+            for (size_t j = 0; j < entries.size(); ++j) {
+                const auto& status = completion.entryStatus[j];
+                const size_t index = indices[j];
+                // The SDK exposes no transferred byte count, so a truncated
+                // read is left to checksum verification above.
+                results[index] =
+                    status.ok()
+                        ? tl::expected<size_t, ErrorCode>{requests[index].size}
+                        : tl::make_unexpected(ToErrorCode(status));
+            }
+        }
+    }
     return results;
 }
 
@@ -460,7 +488,6 @@ tl::expected<bool, ErrorCode> KvClientObjectStorageAdapter::Exists(
     if (!initialized_ || !kv_client_) {
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     }
-    // Reject locally; an empty key never reaches the SDK.
     if (logical_key.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -468,8 +495,7 @@ tl::expected<bool, ErrorCode> KvClientObjectStorageAdapter::Exists(
     std::vector<kv::CacheKey> keys{kv::CacheKey::FromString(logical_key)};
     kv::TaskId task_id = kv::kInvalidTaskId;
     const auto submit = kv_client_->QueryAsync(keys, task_id);
-    if (!submit.ok())
-        return tl::make_unexpected(ToErrorCode(submit, OpKind::kExist));
+    if (!submit.ok()) return tl::make_unexpected(ToErrorCode(submit));
 
     // A missing key leaves the task PARTIAL_FAILED, which still carries a
     // trustworthy per-entry result, so it must not be treated as a failure.
@@ -482,8 +508,7 @@ tl::expected<bool, ErrorCode> KvClientObjectStorageAdapter::Exists(
         case kv::StatusCode::ENTRY_KEY_NOT_EXIST:
             return false;
         default:
-            return tl::make_unexpected(
-                ToErrorCode(completion.entryStatus[0], OpKind::kExist));
+            return tl::make_unexpected(ToErrorCode(completion.entryStatus[0]));
     }
 }
 

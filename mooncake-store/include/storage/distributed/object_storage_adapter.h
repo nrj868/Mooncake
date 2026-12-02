@@ -112,6 +112,18 @@ class ObjectStorageAdapter {
 
     virtual tl::expected<void, ErrorCode> Init() = 0;
 
+    virtual tl::expected<void, ErrorCode> RegisterMemory(
+        void* ptr, size_t size, bool permanent = false) {
+        (void)ptr;
+        (void)size;
+        (void)permanent;
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual tl::expected<void, ErrorCode> UnregisterMemory(void* ptr) {
+        (void)ptr;
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
     // Performs an end-to-end service check after Init(). Implementations may
     // create a temporary object but must make a best effort to clean it up.
     // Optional for source compatibility. Enabling health checks on an adapter

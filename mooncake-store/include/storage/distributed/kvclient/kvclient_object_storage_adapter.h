@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,6 @@ inline constexpr char kKvClientAdapterName[] = "kvclient";
 class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
    public:
     explicit KvClientObjectStorageAdapter(KvClientAdapterConfig config = {});
-    // Test seam: inject an SDK client instead of creating one in Init().
     KvClientObjectStorageAdapter(KvClientAdapterConfig config,
                                  std::unique_ptr<kv::KvClient> client);
     ~KvClientObjectStorageAdapter() override;
@@ -43,29 +43,34 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
     tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
 
     tl::expected<void, ErrorCode> Init() override;
+    tl::expected<void, ErrorCode> RegisterMemory(void* ptr, size_t size,
+                                                 bool permanent) override;
+    tl::expected<void, ErrorCode> UnregisterMemory(void* ptr) override;
     const char* GetName() const override { return kKvClientAdapterName; }
 
    private:
-    enum class OpKind { kDelete, kStore, kLoad, kExist };
-
     struct Completion {
         std::vector<kv::Status> entryStatus;
     };
 
+    struct Region {
+        uintptr_t base = 0;
+        size_t size = 0;
+        kv::MRHandle handle = kv::kInvalidMRHandle;
+        bool permanent = false;
+    };
+
     Completion waitForCompletion(kv::TaskId task_id, size_t entry_count);
-    // LOAD and BATCH_STORE share the SDK's entry decoder: a missing entry is a
-    // cache miss on a read and a failed write on a store, so the mapping needs
-    // the operation kind.
-    static ErrorCode ToErrorCode(const kv::Status& status, OpKind op);
-    // Registers one host range with the SDK; the returned handle stays valid
-    // until it is passed to UnregisterBuffers.
-    tl::expected<uint64_t, ErrorCode> RegisterBuffers(void* ptr, size_t size);
-    // Releases the handles, logging any failure the SDK cannot retry.
-    void UnregisterBuffers(const std::vector<uint64_t>& handles);
+    static ErrorCode ToErrorCode(const kv::Status& status);
+    tl::expected<kv::MRHandle, ErrorCode> FindHandle(void* ptr,
+                                                     size_t size) const;
 
     KvClientAdapterConfig config_;
     std::unique_ptr<kv::KvClient> kv_client_;
     bool initialized_ = false;
+
+    mutable std::mutex regions_mutex_;
+    std::vector<Region> regions_;
 };
 
 }  // namespace mooncake
