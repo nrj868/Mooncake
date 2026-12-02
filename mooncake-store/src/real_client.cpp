@@ -1281,6 +1281,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 .offset = 0,
             };
         }
+        client_->SetDfsStagingAllocator(client_buffer_allocator_);
     } else {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
@@ -1656,6 +1657,16 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                        << init_result.error();
             return init_result;
         }
+        if (enable_kvclient && client_buffer_allocator_) {
+            auto dfs = client_->RegisterDfsMemory(
+                client_buffer_allocator_->getBase(),
+                client_buffer_allocator_->size(), true);
+            if (!dfs) {
+                LOG(ERROR) << "KvClient arena registration failed: "
+                           << toString(dfs.error());
+                return dfs;
+            }
+        }
     }
     if (enable_ssd_offload) {
         // The dangling-replica heal in Client::Put needs an existence check
@@ -2014,6 +2025,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         }
         if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
             protocol != "cxl") {
+            client_->SetDfsStagingAllocator(nullptr);
             auto unregister_result = client_->unregisterLocalMemory(
                 client_buffer_allocator_->getBase(), true);
             if (!unregister_result) {
@@ -4868,6 +4880,12 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         // not expose the physical segment beyond what the caller registered.
         registered_buffer_sizes_[buffer] = {size};
     }
+    if (auto dfs = client_->RegisterDfsMemory(buffer, registration_size);
+        !dfs) {
+        VLOG(1) << "KvClient pre-registration unavailable for buffer " << buffer
+                << ", size " << registration_size << ": "
+                << toString(dfs.error()) << "; writes to it will be rejected";
+    }
     return result;
 }
 
@@ -4882,6 +4900,13 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto unregister_result = [&]() -> tl::expected<void, ErrorCode> {
+        if (auto dfs = client_->UnregisterDfsMemory(buffer);
+            !dfs && dfs.error() != ErrorCode::NOT_SUPPORTED) {
+            LOG(ERROR) << "KvClient memory unregistration failed for buffer "
+                       << buffer << ": " << toString(dfs.error())
+                       << "; do not free or remap this buffer";
+            return tl::unexpected(dfs.error());
+        }
         auto &hook = TeUnregisterHookForTestingSlot();
         if (hook) {
             return hook(buffer);

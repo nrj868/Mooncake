@@ -208,11 +208,8 @@ set(MOONCAKE_KVCS_SDK_FOUND
     ${MOONCAKE_KVCS_SDK_FOUND}
     PARENT_SCOPE)
 
-# KVClient is optional, but the SDK does not publish kvclient.pc. Detect it
-# from pkg-config when a future package provides one, otherwise from an
-# explicit SDK root or include/library hints. Set
-# MOONCAKE_KVCLIENT_REQUIRED=ON to turn a missing SDK into a configure error
-# instead of silently skipping the adapter and hiding compile errors.
+# KVClient ships no .pc file; detect from pkg-config or an explicit SDK
+# root. MOONCAKE_KVCLIENT_REQUIRED=ON makes absence fatal, not a silent skip.
 set(MOONCAKE_KVCLIENT_SDK_FOUND OFF)
 # The SDK currently installs libraries but not headers; point this at the SDK
 # source tree, or set MOONCAKE_KVCLIENT_INCLUDE_DIR explicitly.
