@@ -3091,6 +3091,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     // have to walk the slice lists a second time.
     std::vector<uint64_t> request_bytes;
     std::vector<PinnedBufferPool::Buffer> staging_buffers;
+    std::vector<BufferHandle> arena_handles;
     requests.reserve(keys.size());
     request_indices.reserve(keys.size());
     request_bytes.reserve(keys.size());
@@ -3116,41 +3117,89 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
         host_slices.reserve(slice_lists[i]->size());
         uint64_t key_bytes = 0;
         bool staging_succeeded = true;
-        for (const auto& slice : *slice_lists[i]) {
-            device::PointerInfo info{};
-            auto* device = slice.ptr == nullptr
-                               ? nullptr
-                               : runtime_accelerator.FindDeviceForPointer(
-                                     slice.ptr, &info);
-            if (device == nullptr) {
-                key_bytes += slice.size;
-                host_slices.push_back(slice);
-                continue;
-            }
 
-            staging_performed = true;
-            device->SetContext(info.device_id);
-            auto buffer = pinned_buffer_pool_->Acquire(slice.size);
-            if (!device->Copy(buffer.data, slice.ptr, slice.size,
-                              device::CopyDirection::kDeviceToHost)) {
-                LOG(ERROR) << "DFS D2H staging failed, action=stage, key="
-                           << keys[i] << ", size=" << slice.size
-                           << ", device_id=" << info.device_id;
-                pinned_buffer_pool_->Release(std::move(buffer));
-                results[i] = ErrorCode::TRANSFER_FAIL;
-                staging_succeeded = false;
-                break;
+        uint64_t total_bytes = 0;
+        bool has_device_slice = false;
+        for (const auto& slice : *slice_lists[i]) {
+            total_bytes += slice.size;
+            if (slice.ptr != nullptr &&
+                runtime_accelerator.FindDeviceForPointer(slice.ptr) !=
+                    nullptr) {
+                has_device_slice = true;
             }
-            key_bytes += slice.size;
-            host_slices.emplace_back(Slice{buffer.data, slice.size});
-            staging_buffers.push_back(std::move(buffer));
+        }
+        // One contiguous arena block per key: the adapter requires physically
+        // contiguous iovecs, and the arena is already registered with the SDK.
+        std::optional<BufferHandle> arena_block;
+        if (has_device_slice && dfs_staging_allocator_ &&
+            dfs_storage_backend_->UsesKvClient() && total_bytes > 0) {
+            arena_block = dfs_staging_allocator_->allocate(
+                static_cast<size_t>(total_bytes));
+        }
+
+        if (arena_block) {
+            staging_performed = true;
+            auto* dst = static_cast<char*>(arena_block->ptr());
+            size_t offset = 0;
+            for (const auto& slice : *slice_lists[i]) {
+                if (!runtime_accelerator.CopyToHost(dst + offset, slice.ptr,
+                                                    slice.size)) {
+                    LOG(ERROR) << "DFS arena staging failed, key=" << keys[i]
+                               << ", size=" << slice.size;
+                    results[i] = ErrorCode::TRANSFER_FAIL;
+                    staging_succeeded = false;
+                    break;
+                }
+                host_slices.emplace_back(Slice{dst + offset, slice.size});
+                offset += slice.size;
+            }
+            key_bytes = total_bytes;
+            if (staging_succeeded) {
+                arena_handles.push_back(std::move(*arena_block));
+            }
+        } else if (has_device_slice && dfs_storage_backend_->UsesKvClient()) {
+            // The adapter only accepts registered memory, so a device slice
+            // that cannot be staged into the arena has nowhere to go.
+            LOG(ERROR) << "DFS staging arena exhausted, key=" << keys[i]
+                       << ", size=" << total_bytes;
+            results[i] = ErrorCode::NO_AVAILABLE_HANDLE;
+            staging_succeeded = false;
+        } else {
+            for (const auto& slice : *slice_lists[i]) {
+                device::PointerInfo info{};
+                auto* device = slice.ptr == nullptr
+                                   ? nullptr
+                                   : runtime_accelerator.FindDeviceForPointer(
+                                         slice.ptr, &info);
+                if (device == nullptr) {
+                    key_bytes += slice.size;
+                    host_slices.push_back(slice);
+                    continue;
+                }
+
+                staging_performed = true;
+                device->SetContext(info.device_id);
+                auto buffer = pinned_buffer_pool_->Acquire(slice.size);
+                if (!device->Copy(buffer.data, slice.ptr, slice.size,
+                                  device::CopyDirection::kDeviceToHost)) {
+                    LOG(ERROR) << "DFS D2H staging failed, action=stage, key="
+                               << keys[i] << ", size=" << slice.size
+                               << ", device_id=" << info.device_id;
+                    pinned_buffer_pool_->Release(std::move(buffer));
+                    results[i] = ErrorCode::TRANSFER_FAIL;
+                    staging_succeeded = false;
+                    break;
+                }
+                key_bytes += slice.size;
+                host_slices.emplace_back(Slice{buffer.data, slice.size});
+                staging_buffers.push_back(std::move(buffer));
+            }
         }
         if (!staging_succeeded) {
             // Counted as a DFS write failure: the key was destined for DFS and
             // never got there, even though the backend was never reached.
             if (dfs_metric) {
-                dfs_metric->RecordWriteErrors(
-                    toString(ErrorCode::TRANSFER_FAIL));
+                dfs_metric->RecordWriteErrors(toString(results[i]));
             }
             continue;
         }
@@ -4503,6 +4552,19 @@ bool Client::CanReadDfsReplicaIntoHostMemory(
     const Replica::Descriptor& replica) const {
     return replica.is_dfs_replica() && dfs_storage_backend_ &&
            dfs_storage_backend_->SupportsArbitraryHostReadBuffers();
+}
+
+tl::expected<void, ErrorCode> Client::RegisterDfsMemory(void* ptr, size_t size,
+                                                        bool permanent) {
+    if (!dfs_storage_backend_)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    return dfs_storage_backend_->RegisterObjectMemory(ptr, size, permanent);
+}
+
+tl::expected<void, ErrorCode> Client::UnregisterDfsMemory(void* ptr) {
+    if (!dfs_storage_backend_)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    return dfs_storage_backend_->UnregisterObjectMemory(ptr);
 }
 
 tl::expected<void, ErrorCode> Client::PromotionObjectHeartbeat(

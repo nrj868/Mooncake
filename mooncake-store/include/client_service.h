@@ -16,6 +16,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "client_buffer.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -792,6 +793,13 @@ class Client {
         const std::vector<StorageObjectMetadata>& metadatas);
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
+    void SetDfsStagingAllocator(
+        std::shared_ptr<ClientBufferAllocator> allocator) {
+        dfs_staging_allocator_ = std::move(allocator);
+    }
+    tl::expected<void, ErrorCode> RegisterDfsMemory(void* ptr, size_t size,
+                                                    bool permanent = false);
+    tl::expected<void, ErrorCode> UnregisterDfsMemory(void* ptr);
 
     /**
      * @brief Fetch tasks assigned to a client
@@ -1252,6 +1260,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::shared_ptr<ClientBufferAllocator> dfs_staging_allocator_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
