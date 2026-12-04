@@ -24,6 +24,7 @@ echo "Cleaning wheel-build directory"
 rm -rf mooncake-wheel/mooncake_transfer_engine*
 rm -rf mooncake-wheel/build/
 rm -f mooncake-wheel/mooncake/*.so
+rm -f mooncake-wheel/mooncake/include/external_store_plugin.h
 
 if [ -d "${BUILD_DIR_ABS}/ep_pg_staging/_pg_jit" ]; then
     rm -rf mooncake-wheel/mooncake/_pg_jit
@@ -63,6 +64,8 @@ cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
 if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     echo "Copying _store extension..."
     cp ${BUILD_DIR}/mooncake-integration/_store.*.so mooncake-wheel/mooncake/
+    install -Dm644 -t mooncake-wheel/mooncake/include \
+        mooncake-store/include/storage/external/external_store_plugin.h
     echo "Copying master binary..."
     # Copy master binary
     cp ${BUILD_DIR}/mooncake-store/src/mooncake_master mooncake-wheel/mooncake/
