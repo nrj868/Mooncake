@@ -496,6 +496,14 @@ else()
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
 endif()
+# mooncake_store links Mooncake::kvclient PRIVATE, which does not propagate
+# include dirs, so the test must link it too to see the SDK headers.
+if(MOONCAKE_KVCLIENT_SDK_FOUND)
+  add_store_test(kvclient_object_storage_adapter_test
+                 kvclient_object_storage_adapter_test.cpp)
+  target_link_libraries(kvclient_object_storage_adapter_test
+                        PRIVATE Mooncake::kvclient)
+endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)

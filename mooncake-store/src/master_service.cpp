@@ -905,9 +905,6 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     }
 
     if (dfs_config.UsesKvClient()) {
-        // KVClient has no snapshot/oplog restore path, so reject the
-        // combination at startup instead of letting a later restore fail
-        // silently.
         if (recovery_enabled) {
             LOG(ERROR) << "KVClient DFS cannot be enabled with snapshot or "
                           "oplog recovery because metadata restoration is not "
@@ -916,7 +913,6 @@ void MasterService::InitDfsAllocatorFromEnvironment(
                 "KVClient DFS is incompatible with snapshot/oplog recovery");
         }
         use_kvclient_ = true;
-        // Object storage: no EFC target and no watermark eviction.
         LOG(INFO) << "KVClient distributed object storage initialized, config={"
                   << dfs_config.FormatStr() << "}";
         return;
@@ -6427,7 +6423,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        use_kvcs_;
+                                        (use_kvcs_ || use_kvclient_);
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -6444,8 +6440,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
-                   r.is_dfs_replica() && r.id() == *expected_replica_id;
+            return (use_kvcs_ || use_kvclient_) &&
+                   expected_replica_id != nullptr && r.is_dfs_replica() &&
+                   r.id() == *expected_replica_id;
         }
         return false;
     };

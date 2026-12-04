@@ -8,8 +8,7 @@
 
 namespace mooncake {
 
-// Vendor-neutral factory declaration: this header is SDK-free and is the only
-// kvclient header storage_backend.cpp may include.
+// SDK-free: the only kvclient header storage_backend.cpp may include.
 tl::expected<std::unique_ptr<ObjectStorageAdapter>, ErrorCode>
 CreateKvClientObjectStorageAdapter();
 

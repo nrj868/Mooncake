@@ -7220,8 +7220,7 @@ CreateStorageBackend(const FileStorageConfig& config) {
             } else if (distributed_config.UsesKvClient()) {
 #ifdef MOONCAKE_HAVE_KVCLIENT_SDK
                 auto adapter = CreateKvClientObjectStorageAdapter();
-                if (!adapter)
-                    return tl::make_unexpected(adapter.error());
+                if (!adapter) return tl::make_unexpected(adapter.error());
                 object_storage_adapter = std::move(*adapter);
 #else
                 LOG(ERROR) << "KVClient SDK not built in; kvclient backend "
