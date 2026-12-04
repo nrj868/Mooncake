@@ -435,17 +435,16 @@ FinalizeDecision DetermineFinalizeDecision(
 void CompleteExternalPut(
     tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
     std::span<tl::expected<void, ErrorCode>> native_results) {
-    if (!submission) {
-        LOG(WARNING) << "External put submission failed: "
-                     << submission.error();
+    auto batch = submission.and_then(&ExternalStoreTaskGuard::Wait);
+    if (!batch) {
+        LOG(WARNING) << "External put failed: " << batch.error();
         return;
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submission->Wait(output);
-    for (size_t i = 0; i < statuses.size(); ++i) {
-        if (!statuses[i]) {
+    for (size_t i = 0; i < batch->size(); ++i) {
+        const auto& item = (*batch)[i];
+        if (!item) {
             LOG(WARNING) << "External store operation failed at index=" << i
-                         << ": " << statuses[i].error();
+                         << ": " << item.error();
         } else {
             native_results[i] = {};
         }
@@ -462,17 +461,16 @@ tl::expected<void, ErrorCode> CompleteExternalPut(
 // Drain external deletes for diagnostics; callers return the native result.
 void CompleteExternalRemove(
     tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission) {
-    if (!submission) {
-        LOG(WARNING) << "External delete submission failed: "
-                     << submission.error();
+    auto batch = submission.and_then(&ExternalStoreTaskGuard::Wait);
+    if (!batch) {
+        LOG(WARNING) << "External delete failed: " << batch.error();
         return;
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submission->Wait(output);
-    for (size_t i = 0; i < statuses.size(); ++i) {
-        if (!statuses[i]) {
+    for (size_t i = 0; i < batch->size(); ++i) {
+        const auto& item = (*batch)[i];
+        if (!item) {
             LOG(WARNING) << "External delete failed at index=" << i << ": "
-                         << statuses[i].error();
+                         << item.error();
         }
     }
 }
@@ -4329,10 +4327,8 @@ tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key,
     if (!external_store_backend_) return master_client_.ExistKey(key);
     auto submitted = BatchExistsExternalAsync({key});
     auto result = master_client_.ExistKey(key);
-    if (!submitted) return result;
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submitted->Wait(output);
-    if (statuses.front() && output.exists.front()) {
+    auto batch = submitted.and_then(&ExternalStoreTaskGuard::Wait);
+    if (batch && batch->front()) {
         if (external_only_hit) *external_only_hit = !result.value_or(false);
         return true;
     }
@@ -4358,11 +4354,10 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
         response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
     }
 
-    if (!submitted) return response;
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submitted->Wait(output);
+    auto batch = submitted.and_then(&ExternalStoreTaskGuard::Wait);
+    if (!batch) return response;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (statuses[i] && output.exists[i]) {
+        if ((*batch)[i]) {
             if (external_only_indices && !response[i].value_or(false)) {
                 external_only_indices->push_back(i);
             }

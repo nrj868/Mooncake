@@ -78,25 +78,21 @@ Client::BatchExistsExternalAsync(const std::vector<ObjectKey>& keys) {
 std::vector<tl::expected<Client::ExternalObjectInfo, ErrorCode>>
 Client::BatchQueryExternal(const std::vector<ObjectKey>& keys) {
     if (keys.empty()) return {};
-    auto submitted = BatchExistsExternalAsync(keys);
-    if (!submitted) {
+    auto batch =
+        BatchExistsExternalAsync(keys).and_then(&ExternalStoreTaskGuard::Wait);
+    if (!batch) {
         return std::vector<tl::expected<ExternalObjectInfo, ErrorCode>>(
-            keys.size(), tl::unexpected(submitted.error()));
+            keys.size(), tl::unexpected(batch.error()));
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submitted->Wait(output);
     std::vector<tl::expected<ExternalObjectInfo, ErrorCode>> results(
         keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (!statuses[i]) {
-            results[i] = tl::unexpected(statuses[i].error());
-            continue;
-        }
-        auto& info = *results[i];
-        info.exists = output.exists[i] != 0;
-        if (info.exists && i < output.object_sizes.size() &&
-            output.object_sizes[i] != 0) {
-            info.size = output.object_sizes[i];
+        const auto& item = (*batch)[i];
+        if (item) {
+            results[i]->exists = true;
+            if (*item != 0) results[i]->size = *item;
+        } else if (item.error() != ErrorCode::OBJECT_NOT_FOUND) {
+            results[i] = tl::unexpected(item.error());
         }
     }
     return results;

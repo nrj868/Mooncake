@@ -326,8 +326,8 @@ class Client {
     /**
      * @brief Submits complete-object reads to the external backend. No Master
      * RPC. The guard keeps the backend alive. Keep target memory and its
-     * registration valid until Wait returns. Wait reports bytes read for
-     * successful keys in actual_sizes.
+     * registration valid until Wait returns. Wait reports bytes read per
+     * successful key.
      * @param keys Object keys to read.
      * @param targets Destination slices per key; sizes are writable capacities.
      * @return Task guard on acceptance, or ErrorCode if submission fails.

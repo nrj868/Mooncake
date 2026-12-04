@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,20 +17,14 @@ namespace mooncake {
  *
  * Async submissions return a task handle on acceptance, not completion.
  * Consume each accepted handle once with Wait. Source and target memory must
- * remain valid until Wait returns. Operation outputs are supplied to Wait.
+ * remain valid until Wait returns.
  */
 class ExternalStoreBackend final {
    public:
     using TaskHandle = void*;
 
-    struct TaskOutput {
-        // Values are in input key order and valid only for successful items.
-        std::vector<uint8_t> exists;
-        std::vector<size_t> actual_sizes;
-        // Query metadata for present keys. Empty or zero means size
-        // unavailable.
-        std::vector<size_t> object_sizes;
-    };
+    using ItemResult = tl::expected<size_t, ErrorCode>;
+    using BatchResult = tl::expected<std::vector<ItemResult>, ErrorCode>;
 
     // Opens one external store plugin and binds it to the specified tenant.
     static tl::expected<std::shared_ptr<ExternalStoreBackend>, ErrorCode> Open(
@@ -79,8 +72,8 @@ class ExternalStoreBackend final {
         const std::vector<ObjectKey>& keys);
 
     /**
-     * @brief Submits object existence queries. Wait reports 0 (missing) or 1
-     * (present) per key in exists.
+     * @brief Submits object existence queries. A hit returns its logical size
+     * (zero if unknown). A miss returns OBJECT_NOT_FOUND for that key.
      * @param keys Object keys to query.
      * @return Accepted task handle or a submission ErrorCode.
      */
@@ -88,8 +81,8 @@ class ExternalStoreBackend final {
         const std::vector<ObjectKey>& keys);
 
     /**
-     * @brief Submits complete-object reads. Wait reports complete object sizes
-     * in actual_sizes, in input key order.
+     * @brief Submits complete-object reads. Wait returns the bytes read per
+     * key.
      * @param keys Object keys to read.
      * @param targets Destination slices per key, in object-byte order. Sizes
      * are writable capacities.
@@ -101,7 +94,7 @@ class ExternalStoreBackend final {
 
     /**
      * @brief Submits exact byte-range reads into the corresponding slices.
-     * Wait reports bytes read in actual_sizes, in input key order.
+     * Wait returns the total bytes read per key.
      * @param keys Object keys to read.
      * @param targets Destination slices per key; sizes are exact read lengths.
      * @param source_offsets Object-byte offsets matching each target slice.
@@ -116,13 +109,11 @@ class ExternalStoreBackend final {
      * @brief Waits for completion and consumes the task handle. All task access
      * to memory and registrations ends before return, including on timeout.
      * @param task Handle consumed on entry, including if Wait throws.
-     * @param output Operation results, valid only for successful items. Fields
-     * not used by the operation are empty. Must remain valid during this call.
-     * @return One completion status per input key, in input order. Operation
-     * outputs are valid only for successful items.
+     * @return A batch error, or one result per key in input order. A successful
+     * item contains bytes read, the size of a query hit (zero if unknown), or
+     * zero for a write or removal.
      */
-    std::vector<tl::expected<void, ErrorCode>> Wait(TaskHandle task,
-                                                    TaskOutput& output);
+    BatchResult Wait(TaskHandle task);
 
     /**
      * @brief Registers a transfer region. Unsupported memory is skipped.
@@ -147,10 +138,9 @@ class ExternalStoreBackend final {
     void* library_ = nullptr;
     const mc_store_plugin* api_ = nullptr;
     void* instance_ = nullptr;
-    tl::expected<TaskHandle, ErrorCode> Submit(
-        uint32_t op, const std::vector<ObjectKey>& keys,
-        const std::vector<std::vector<Slice>>* slices = nullptr,
-        const std::vector<std::vector<size_t>>* offsets = nullptr);
+    template <class SubmitBatch>
+    tl::expected<TaskHandle, ErrorCode> Submit(size_t count,
+                                               SubmitBatch submit_batch);
 };
 
 /**
@@ -179,12 +169,10 @@ class ExternalStoreTaskGuard {
 
     /**
      * @brief Waits for completion and consumes the task.
-     * @param output Operation results supplied to the backend Wait.
-     * @return Backend statuses, or empty statuses and output for an empty or
-     * moved-from guard. Such guards perform no backend work.
+     * @return The backend completion, or an empty batch for an empty or
+     * moved-from guard.
      */
-    std::vector<tl::expected<void, ErrorCode>> Wait(
-        ExternalStoreBackend::TaskOutput& output);
+    ExternalStoreBackend::BatchResult Wait();
 
    private:
     std::shared_ptr<ExternalStoreBackend> backend_;

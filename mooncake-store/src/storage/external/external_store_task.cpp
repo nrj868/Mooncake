@@ -15,8 +15,7 @@ ExternalStoreTaskGuard::ExternalStoreTaskGuard(
 ExternalStoreTaskGuard::~ExternalStoreTaskGuard() {
     if (!task_) return;
     try {
-        ExternalStoreBackend::TaskOutput output;
-        (void)Wait(output);
+        (void)Wait();
     } catch (const std::exception& e) {
         LOG(ERROR) << "External store task threw during cleanup: " << e.what();
     } catch (...) {
@@ -32,25 +31,18 @@ ExternalStoreTaskGuard::ExternalStoreTaskGuard(
 ExternalStoreTaskGuard& ExternalStoreTaskGuard::operator=(
     ExternalStoreTaskGuard&& other) {
     if (this != &other) {
-        if (task_) {
-            ExternalStoreBackend::TaskOutput output;
-            (void)Wait(output);
-        }
+        if (task_) (void)Wait();
         backend_ = std::move(other.backend_);
         task_ = std::exchange(other.task_, std::nullopt);
     }
     return *this;
 }
 
-std::vector<tl::expected<void, ErrorCode>> ExternalStoreTaskGuard::Wait(
-    ExternalStoreBackend::TaskOutput& output) {
+ExternalStoreBackend::BatchResult ExternalStoreTaskGuard::Wait() {
     auto task = std::exchange(task_, std::nullopt);
-    if (!task) {
-        output = {};
-        return {};
-    }
+    if (!task) return {};
     auto backend = std::move(backend_);
-    return backend->Wait(*task, output);
+    return backend->Wait(*task);
 }
 
 }  // namespace mooncake

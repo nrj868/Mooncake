@@ -210,21 +210,18 @@ void CollectExternalReadResults(
             results[index] = std::move(value);
         }
     };
-    if (!submission) {
+    auto batch = submission.and_then(&ExternalStoreTaskGuard::Wait);
+    if (!batch) {
         for (size_t index : indices) {
-            set_result(index, tl::unexpected(submission.error()));
+            set_result(index, tl::unexpected(batch.error()));
         }
         return;
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submission->Wait(output);
     for (size_t i = 0; i < indices.size(); ++i) {
-        if (statuses[i]) {
-            set_result(indices[i],
-                       static_cast<int64_t>(output.actual_sizes[i]));
-        } else {
-            set_result(indices[i], tl::unexpected(statuses[i].error()));
-        }
+        const auto &item = (*batch)[i];
+        set_result(indices[i], item.map([](size_t bytes) {
+            return static_cast<int64_t>(bytes);
+        }));
     }
 }
 
@@ -4086,11 +4083,9 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             auto buffer_handle = allocate_buffer(size);
             if (!buffer_handle) return nullptr;
             const Slice target{buffer_handle->ptr(), size};
-            auto submitted = client_->BatchGetExternalAsync({key}, {{target}});
-            if (!submitted) return nullptr;
-            ExternalStoreBackend::TaskOutput output;
-            auto statuses = submitted->Wait(output);
-            if (!statuses.front() || output.actual_sizes.front() != size) {
+            auto batch = client_->BatchGetExternalAsync({key}, {{target}})
+                             .and_then(&ExternalStoreTaskGuard::Wait);
+            if (!batch || !batch->front() || *batch->front() != size) {
                 return nullptr;
             }
             return buffer_handle;
@@ -8420,14 +8415,7 @@ void RealClient::complete_session_range_put(
     const ExternalTransferRequests &external_requests,
     tl::expected<ExternalStoreTaskGuard, ErrorCode> &external,
     std::vector<tl::expected<int64_t, ErrorCode>> &results) {
-    std::vector<tl::expected<void, ErrorCode>> external_results;
-    if (!external) {
-        external_results.assign(external_requests.result_indices.size(),
-                                tl::unexpected(external.error()));
-    } else {
-        ExternalStoreBackend::TaskOutput output;
-        external_results = external->Wait(output);
-    }
+    auto completed = external.and_then(&ExternalStoreTaskGuard::Wait);
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i : idx_map) {
         auto &session = put_sessions_.at(keys[i]);
@@ -8435,12 +8423,14 @@ void RealClient::complete_session_range_put(
             session.native_error = results[i].error();
         }
     }
-    for (size_t k = 0; k < external_results.size(); ++k) {
+    for (size_t k = 0; k < external_requests.result_indices.size(); ++k) {
         const size_t i = external_requests.result_indices[k];
         auto &session = put_sessions_.at(keys[i]);
-        if (!external_results[k]) {
+        const auto item =
+            completed ? (*completed)[k] : tl::unexpected(completed.error());
+        if (!item) {
             if (!session.external_error) {
-                session.external_error = external_results[k].error();
+                session.external_error = item.error();
                 LOG(WARNING) << "External range write failed, key=" << keys[i]
                              << ", error=" << *session.external_error;
             }
