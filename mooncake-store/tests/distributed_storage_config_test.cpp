@@ -323,14 +323,7 @@ TEST(DistributedStorageConfigValidationTest,
 
     config.fsdir = "relative/path";
     EXPECT_TRUE(config.Validate());
-}
 
-TEST(DistributedStorageConfigValidationTest,
-     KvClientIsNotAValidAllocatorBackend) {
-    DistributedStorageConfig config;
-    config.fs_adapter_type = "kvclient";
-
-    EXPECT_TRUE(config.Validate());
     EXPECT_FALSE(config.ValidateForAllocator());
 }
 

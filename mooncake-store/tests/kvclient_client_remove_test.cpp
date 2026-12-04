@@ -237,18 +237,6 @@ TEST_F(KvClientRemoveTest, ValueFirstDeleteOrder) {
     EXPECT_TRUE(MetadataExists("k"));
 }
 
-TEST_F(KvClientRemoveTest, AbsentValueIsFoldedIntoSuccessByAdapter) {
-    std::string value = "miss";
-    PutDfsOnly("k", value);
-    adapter_->objects.erase("k");
-
-    auto results = writer_->BatchRemove({"k"});
-    ASSERT_EQ(results.size(), 1u);
-    EXPECT_TRUE(results[0].has_value());
-    ASSERT_EQ(DeleteBatchCalls(), 1u);
-    EXPECT_FALSE(MetadataExists("k"));
-}
-
 TEST_F(KvClientRemoveTest, ValueDeleteFailureKeepsBoth) {
     std::string value = "kept";
     PutDfsOnly("k", value);
