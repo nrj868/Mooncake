@@ -7,7 +7,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <set>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,18 @@ std::vector<tl::expected<T, ErrorCode>> Errors(size_t count, ErrorCode error) {
     for (size_t i = 0; i < count; ++i)
         results.emplace_back(tl::make_unexpected(error));
     return results;
+}
+
+kv::KVBuffer MakeEntry(std::string_view logical_key, const void* ptr,
+                       size_t size, kv::MRHandle handle) {
+    kv::KVBuffer entry;
+    entry.key = kv::CacheKey::FromString(std::string(logical_key));
+    entry.buffer.region = {kv::MemoryType::HOST,
+                           reinterpret_cast<uint64_t>(ptr), size, -1, -1};
+    entry.buffer.handle = handle;
+    entry.offset = 0;
+    entry.mrKey = std::nullopt;
+    return entry;
 }
 
 }  // namespace
@@ -332,9 +345,10 @@ KvClientObjectStorageAdapter::PutBatch(
         }
     };
 
-    std::set<std::string> seen;
+    std::unordered_set<std::string_view> seen;
     std::vector<kv::KVBuffer> entries;
     std::vector<size_t> indices;
+    seen.reserve(requests.size());
     entries.reserve(requests.size());
     indices.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -344,7 +358,7 @@ KvClientObjectStorageAdapter::PutBatch(
             continue;
         }
         const std::string& logical_key = requests[i].logical_key;
-        if (seen.find(logical_key) != seen.end()) {
+        if (!seen.insert(logical_key).second) {
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
@@ -378,18 +392,8 @@ KvClientObjectStorageAdapter::PutBatch(
             results[i] = tl::make_unexpected(handle.error());
             continue;
         }
-        seen.insert(logical_key);
-
-        kv::KVBuffer entry;
-        entry.key = kv::CacheKey::FromString(logical_key);
-        entry.buffer.region = {
-            kv::MemoryType::HOST,
-            reinterpret_cast<uint64_t>(requests[i].iov[0].iov_base), total, -1,
-            -1};
-        entry.buffer.handle = *handle;
-        entry.offset = 0;
-        entry.mrKey = std::nullopt;
-        entries.push_back(std::move(entry));
+        entries.push_back(MakeEntry(logical_key, requests[i].iov[0].iov_base,
+                                    total, *handle));
         indices.push_back(i);
     }
 
@@ -446,16 +450,8 @@ KvClientObjectStorageAdapter::GetBatch(
             results[i] = tl::make_unexpected(handle.error());
             continue;
         }
-
-        kv::KVBuffer entry;
-        entry.key = kv::CacheKey::FromString(requests[i].logical_key);
-        entry.buffer.region = {kv::MemoryType::HOST,
-                               reinterpret_cast<uint64_t>(requests[i].buffer),
-                               requests[i].size, -1, -1};
-        entry.buffer.handle = *handle;
-        entry.offset = 0;
-        entry.mrKey = std::nullopt;
-        entries.push_back(std::move(entry));
+        entries.push_back(MakeEntry(requests[i].logical_key, requests[i].buffer,
+                                    requests[i].size, *handle));
         indices.push_back(i);
     }
 
