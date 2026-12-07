@@ -990,6 +990,49 @@ TEST_F(RealClientTest, BasicPutGetOperations) {
     EXPECT_EQ(exist_result, 1) << "Key should exist";
 }
 
+TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto config = MakeConfigDict("127.0.0.1", "16MB", "16MB");
+    config[CONFIG_KEY_PROTOCOL] = "tcp";
+    config[CONFIG_KEY_TENANT_ID] = "tenant";
+
+    auto native = RealClient::create();
+    {
+        ScopedEnvVar no_plugin("MC_EXTERNAL_STORE_PLUGIN");
+        ASSERT_TRUE(native->setup_internal(config));
+    }
+    {
+        ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
+        ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
+                             R"({"config_path":"test"})");
+        ASSERT_TRUE(py_client_->setup_internal(config));
+    }
+
+    const std::string key = "external-copy";
+    const std::string value("KV\0cache", 8);
+    ASSERT_EQ(py_client_->put(key, std::span<const char>(value)), 0);
+    {
+        auto copy = native->get_buffer(key);
+        ASSERT_NE(copy, nullptr);
+        ASSERT_EQ(
+            std::string(static_cast<const char*>(copy->ptr()), copy->size()),
+            value);
+    }
+    // Only the plugin still has the object after the native client removes it.
+    ASSERT_EQ(native->remove(key, /*force=*/true), 0);
+    ASSERT_EQ(native->isExist(key), 0);
+    EXPECT_EQ(py_client_->batchIsExist({"missing", key}),
+              (std::vector<int>{0, 1}));
+
+    std::string dest(value.size() + 1, '?');
+    ASSERT_EQ(py_client_->register_buffer(dest.data(), dest.size()), 0);
+    EXPECT_EQ(py_client_->batch_get_into({key}, {dest.data()}, {dest.size()}),
+              std::vector<int64_t>{static_cast<int64_t>(value.size())});
+    EXPECT_EQ(dest, value + '?');
+    EXPECT_EQ(py_client_->unregister_buffer(dest.data()), 0);
+}
+
 TEST_F(RealClientTest, GetIntoAcceptsSubrangeOfLocalRegisteredBuffer) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";
