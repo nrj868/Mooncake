@@ -339,6 +339,19 @@ TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidStoragePath) {
     EXPECT_TRUE(config.Validate());
 }
 
+TEST_F(FileStorageConfigTest, RemoteObjectStorageSkipsLocalPathChecks) {
+    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER");
+    fs_adapter.Set("kvclient");
+
+    FileStorageConfig config;
+    config.storage_backend_type = StorageBackendType::kDistributed;
+    config.storage_filepath.clear();
+    EXPECT_TRUE(config.Validate());
+
+    fs_adapter.Set("posix");
+    EXPECT_FALSE(config.Validate());
+}
+
 TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidLimits) {
     FileStorageConfig config;
     config.storage_filepath = "/tmp";

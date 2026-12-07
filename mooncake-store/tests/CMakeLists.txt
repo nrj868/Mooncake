@@ -423,6 +423,7 @@ if(NOT MOONCAKE_KVCLIENT_SDK_FOUND)
                              PRIVATE MOONCAKE_KVCLIENT_TEST_NO_SDK=1)
 endif()
 add_store_test(dfs_sync_client_test dfs_sync_client_test.cpp)
+add_store_test(kvclient_client_remove_test kvclient_client_remove_test.cpp)
 add_test(
   NAME dfs_read_checksum_test
   COMMAND

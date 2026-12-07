@@ -227,6 +227,27 @@ TEST_F(MasterServiceTest,
     std::filesystem::remove_all(dfs_root);
 }
 
+TEST_F(MasterServiceTest, KvClientObjectStorageRejectsRecovery) {
+    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "kvclient");
+    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    MasterServiceConfig config;
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.ha_backend_type = "etcd";
+    EXPECT_THROW({ MasterService service(config); }, std::invalid_argument);
+}
+
+TEST_F(MasterServiceTest, KvClientAdapterAloneEnablesDfs) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "kvclient");
+    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    MasterService service(MasterServiceConfig{});
+    EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
+}
+
 TEST_F(MasterServiceTest, KvcsStandbyRestoreAcceptsObjectStorageDfsReplica) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
