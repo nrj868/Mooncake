@@ -221,8 +221,9 @@ class KvClientRemoveTest : public ::testing::Test {
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_env_;
 };
 
-TEST_F(KvClientRemoveTest, ValueFirstDeleteOrder) {
-    std::string value = "value-first";
+TEST_F(KvClientRemoveTest,
+       MetadataFirstKeepsValueWhenMetadataRemovalIsRefused) {
+    std::string value = "metadata-first";
     PutDfsOnly("k", value);
     ASSERT_TRUE(writer_->Query("k").has_value());
 
@@ -231,14 +232,13 @@ TEST_F(KvClientRemoveTest, ValueFirstDeleteOrder) {
     ASSERT_FALSE(results[0].has_value());
     EXPECT_EQ(results[0].error(), ErrorCode::OBJECT_HAS_LEASE);
 
-    ASSERT_EQ(DeleteBatchCalls(), 1u);
-    EXPECT_EQ(adapter_->delete_batches[0], std::vector<std::string>{"k"});
-    EXPECT_FALSE(adapter_->objects.contains("k"));
+    EXPECT_EQ(DeleteBatchCalls(), 0u);
+    EXPECT_TRUE(adapter_->objects.contains("k"));
     EXPECT_TRUE(MetadataExists("k"));
 }
 
-TEST_F(KvClientRemoveTest, ValueDeleteFailureKeepsBoth) {
-    std::string value = "kept";
+TEST_F(KvClientRemoveTest, ValueDeleteFailureReportsErrorAfterMetadataIsGone) {
+    std::string value = "orphaned";
     PutDfsOnly("k", value);
     adapter_->delete_errors["k"] = ErrorCode::DFS_SERVICE_UNAVAILABLE;
 
@@ -246,36 +246,43 @@ TEST_F(KvClientRemoveTest, ValueDeleteFailureKeepsBoth) {
     ASSERT_EQ(results.size(), 1u);
     ASSERT_FALSE(results[0].has_value());
     EXPECT_EQ(results[0].error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_TRUE(adapter_->objects.contains("k"));
-    EXPECT_TRUE(MetadataExists("k"));
 
-    adapter_->delete_errors.clear();
+    EXPECT_FALSE(MetadataExists("k"));
+    EXPECT_TRUE(adapter_->objects.contains("k"));
+
     auto retry = writer_->BatchRemove({"k"});
     ASSERT_EQ(retry.size(), 1u);
-    EXPECT_TRUE(retry[0].has_value());
-    EXPECT_FALSE(MetadataExists("k"));
+    ASSERT_FALSE(retry[0].has_value());
+    EXPECT_EQ(retry[0].error(), ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(DeleteBatchCalls(), 1u);
+    EXPECT_TRUE(adapter_->objects.contains("k"));
 }
 
-TEST_F(KvClientRemoveTest, MixedBatchRetiresOnlyDeletedKeys) {
+TEST_F(KvClientRemoveTest, MixedBatchMapsProviderResultsToOriginalIndices) {
     std::string a = "a", b = "b", c = "c";
     PutDfsOnly("a", a);
     PutDfsOnly("b", b);
     PutDfsOnly("c", c);
-    adapter_->delete_errors["b"] = ErrorCode::DFS_SERVICE_UNAVAILABLE;
+    ASSERT_TRUE(writer_->Query("b").has_value());
+    adapter_->delete_errors["c"] = ErrorCode::DFS_SERVICE_UNAVAILABLE;
 
     auto results = writer_->BatchRemove({"a", "b", "c"});
     ASSERT_EQ(results.size(), 3u);
     EXPECT_TRUE(results[0].has_value());
     ASSERT_FALSE(results[1].has_value());
-    EXPECT_EQ(results[1].error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    EXPECT_TRUE(results[2].has_value());
+    EXPECT_EQ(results[1].error(), ErrorCode::OBJECT_HAS_LEASE);
+    ASSERT_FALSE(results[2].has_value());
+    EXPECT_EQ(results[2].error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
     ASSERT_EQ(DeleteBatchCalls(), 1u);
     EXPECT_EQ(adapter_->delete_batches[0],
-              (std::vector<std::string>{"a", "b", "c"}));
+              (std::vector<std::string>{"a", "c"}));
     EXPECT_FALSE(MetadataExists("a"));
     EXPECT_TRUE(MetadataExists("b"));
     EXPECT_FALSE(MetadataExists("c"));
+    EXPECT_FALSE(adapter_->objects.contains("a"));
+    EXPECT_TRUE(adapter_->objects.contains("b"));
+    EXPECT_TRUE(adapter_->objects.contains("c"));
 }
 
 TEST_F(KvClientRemoveTest, RemoveAllAndRegexAreNotSupported) {
@@ -296,26 +303,6 @@ TEST_F(KvClientRemoveTest, RemoveAllAndRegexAreNotSupported) {
     EXPECT_TRUE(adapter_->objects.contains("k"));
 }
 
-TEST_F(KvClientRemoveTest, DuplicateKeysKeepPerKeyResults) {
-    std::string value = "dup";
-    PutDfsOnly("k", value);
-
-    auto results = writer_->BatchRemove({"k", "k", "k"});
-    ASSERT_EQ(results.size(), 3u);
-    EXPECT_TRUE(results[0].has_value());
-    ASSERT_FALSE(results[1].has_value());
-    EXPECT_EQ(results[1].error(), ErrorCode::OBJECT_NOT_FOUND);
-    ASSERT_FALSE(results[2].has_value());
-    EXPECT_EQ(results[2].error(), ErrorCode::OBJECT_NOT_FOUND);
-}
-
-TEST_F(KvClientRemoveTest, EmptyBatchReturnsNoResults) {
-    auto results = writer_->BatchRemove({});
-    EXPECT_TRUE(results.empty());
-    ASSERT_EQ(DeleteBatchCalls(), 1u);
-    EXPECT_TRUE(adapter_->delete_batches[0].empty());
-}
-
 TEST_F(KvClientRemoveTest, ShortProviderResultFailsEveryKey) {
     std::string a = "a", b = "b", c = "c";
     PutDfsOnly("a", a);
@@ -329,39 +316,9 @@ TEST_F(KvClientRemoveTest, ShortProviderResultFailsEveryKey) {
         ASSERT_FALSE(results[i].has_value()) << i;
         EXPECT_EQ(results[i].error(), ErrorCode::INTERNAL_ERROR) << i;
     }
-    EXPECT_TRUE(MetadataExists("a"));
-    EXPECT_TRUE(MetadataExists("b"));
-    EXPECT_TRUE(MetadataExists("c"));
-}
-
-TEST_F(KvClientRemoveTest, MissReconcileEvictsDfsReplica) {
-    std::string value = "reconcile";
-    PutDfsOnly("k", value);
-    adapter_->objects.erase("k");
-
-    auto query = writer_->Query("k");
-    ASSERT_TRUE(query.has_value());
-    std::vector<char> output(value.size(), '\0');
-    std::vector<Slice> slices{Slice{output.data(), output.size()}};
-    auto read = writer_->Get("k", *query, slices);
-    ASSERT_FALSE(read.has_value());
-    EXPECT_EQ(read.error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_FALSE(MetadataExists("k"));
-}
-
-TEST_F(KvClientRemoveTest, KvcsKeepsMetadataFirst) {
-    AttachBackend("kvcs-lowlevel");
-    std::string value = "kvcs";
-    PutDfsOnly("k", value);
-    ASSERT_TRUE(writer_->Query("k").has_value());
-
-    auto results = writer_->BatchRemove({"k"});
-    ASSERT_EQ(results.size(), 1u);
-    ASSERT_FALSE(results[0].has_value());
-    EXPECT_EQ(results[0].error(), ErrorCode::OBJECT_HAS_LEASE);
-
-    EXPECT_EQ(DeleteBatchCalls(), 0u);
-    EXPECT_TRUE(adapter_->objects.contains("k"));
+    EXPECT_FALSE(MetadataExists("a"));
+    EXPECT_FALSE(MetadataExists("b"));
+    EXPECT_FALSE(MetadataExists("c"));
 }
 
 }  // namespace

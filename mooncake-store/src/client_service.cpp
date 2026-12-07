@@ -3928,16 +3928,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         hot_cache_->BumpKeyGenerations(keys);
     }
 
-    const bool value_first =
-        dfs_storage_backend_ && dfs_storage_backend_->UsesKvClient();
-
-    auto results = value_first ? dfs_storage_backend_->BatchDeleteObjects(keys)
-                               : master_client_.BatchRemove(keys, force);
-
-    if (value_first && results.size() != keys.size()) {
-        results.assign(keys.size(),
-                       tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-    }
+    auto results = master_client_.BatchRemove(keys, force);
 
     const size_t result_count = std::min(keys.size(), results.size());
     std::vector<std::string> removed_keys;
@@ -3951,20 +3942,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         }
     }
 
-    if (!removed_keys.empty() &&
-        (value_first ||
-         (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()))) {
+    if (dfs_storage_backend_ &&
+        (dfs_storage_backend_->UsesKvcs() ||
+         dfs_storage_backend_->UsesKvClient()) &&
+        !removed_keys.empty()) {
         const auto deleted =
-            value_first
-                ? master_client_.BatchRemove(removed_keys, force)
-                : dfs_storage_backend_->BatchDeleteObjects(removed_keys);
+            dfs_storage_backend_->BatchDeleteObjects(removed_keys);
         if (deleted.size() != removed_keys.size()) {
             for (size_t index : removed_indices) {
                 results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
         } else {
             for (size_t i = 0; i < deleted.size(); ++i) {
-                results[removed_indices[i]] = deleted[i];
+                if (!deleted[i]) results[removed_indices[i]] = deleted[i];
             }
         }
     }
