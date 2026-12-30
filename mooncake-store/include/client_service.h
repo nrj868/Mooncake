@@ -410,8 +410,8 @@ class Client {
     /**
      * @brief Submits complete-object reads to the external backend. No Master
      * RPC. The guard keeps the backend alive. Keep target memory and its
-     * registration valid until Wait returns. Wait reports bytes read for
-     * successful keys in actual_sizes.
+     * registration valid until completion. Call Wait to finish staged device
+     * reads and obtain the byte counts for successful keys in actual_sizes.
      * @param keys Object keys to read.
      * @param targets Destination slices per key; sizes are writable capacities.
      * @return Task guard on acceptance, or ErrorCode if submission fails.
@@ -1257,6 +1257,10 @@ class Client {
                                  bool registered, bool allow_nvlink) const;
 
     tl::expected<void, ErrorCode> InitExternalStoreBackendFromEnvironment();
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> SubmitExternalIO(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& slices, bool write,
+        const std::vector<std::vector<size_t>>* offsets = nullptr);
     tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchExistsExternalAsync(
         const std::vector<ObjectKey>& keys);
     /**
@@ -1495,10 +1499,9 @@ class Client {
     const std::string protocol_;
     const bool object_checksum_enabled_;
 
-    // Client persistent thread pool for async operations
-    // Pinned host memory pool for GPU D2H staging (must outlive
-    // write_thread_pool_)
-    std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
+    // External tasks can retain the pool after Client destruction. It must
+    // also outlive write_thread_pool_.
+    std::shared_ptr<PinnedBufferPool> pinned_buffer_pool_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;

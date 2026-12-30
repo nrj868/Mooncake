@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #include "client_service.h"
+#include "device/accelerator_registry.h"
 #include "embedded_master.h"
 #include "storage/external/external_store_backend.h"
 
@@ -155,6 +157,130 @@ TEST(ExternalStoreBackendTest, GuardConsumesTaskBeforeShutdown) {
     ASSERT_TRUE(backend->Shutdown());  // Plugin checks every task was consumed.
     EXPECT_TRUE(backend->Shutdown());
     EXPECT_FALSE(backend->BatchExistsAsync({"closed"}));
+}
+
+class TestDevice final : public device::AcceleratorDevice {
+   public:
+    device::AcceleratorVendor Vendor() const override {
+        return device::AcceleratorVendor::kHip;
+    }
+    bool Available(bool) const override { return true; }
+    device::PointerInfo QueryPointer(const void* ptr) const override {
+        if ((ptr == data || ptr == data + 8) && visible)
+            return {device::MemoryKind::kDevice, 0};
+        return {};
+    }
+    int32_t CurrentDeviceId() const override { return 0; }
+    void SetContext(int32_t) const override {}
+    bool Copy(void* dst, const void* src, size_t size,
+              device::CopyDirection) const override {
+        if (fail_copy) return false;
+        std::memcpy(dst, src, size);
+        return true;
+    }
+    PinnedHostBuffer AllocatePinnedHost(size_t) const override { return {}; }
+    char data[16]{};
+    bool visible = true;
+    bool fail_copy = false;
+};
+
+TEST(ExternalStoreBackendTest, GuardStagesDeviceSlicesUntilWait) {
+    static TestDevice gpu;
+    static device::AcceleratorDeviceRegistrar registration(gpu);
+    (void)device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfig{}));
+    auto open = [&](const char* mode) {
+        setenv("MC_TEST_ABI_FAULT", mode, 1);
+        setenv("MC_EXTERNAL_STORE_BACKEND", "plugin", 1);
+        setenv("MC_EXTERNAL_STORE_OPTIONS",
+               R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+               R"("})",
+               1);
+        auto client = Client::Create("127.0.0.1", "P2PHANDSHAKE", "tcp",
+                                     std::nullopt, master.master_address(),
+                                     nullptr, {}, tenant.value());
+        unsetenv("MC_EXTERNAL_STORE_OPTIONS");
+        unsetenv("MC_EXTERNAL_STORE_BACKEND");
+        unsetenv("MC_TEST_ABI_FAULT");
+        return client;
+    };
+    {
+        auto host = open("host");
+        ASSERT_TRUE(host);
+        gpu.fail_copy = true;
+        auto rejected = (*host)->BatchPutExternalRangesAsync(
+            {"put"}, {{{gpu.data, 1}}}, {{4096}});
+        gpu.fail_copy = false;
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), ErrorCode::NOT_SUPPORTED);
+    }
+    auto client = open("host_ranges");
+    ASSERT_TRUE(client);
+    ExternalStoreBackend::TaskOutput output;
+    std::memcpy(gpu.data, "data", 4);
+    auto put = (*client)->BatchPutExternalAsync({"key"}, {{{gpu.data, 4}}});
+    ASSERT_TRUE(put);
+    ASSERT_TRUE(put->Wait(output).at(0));
+    auto range = (*client)->BatchPutExternalRangesAsync(
+        {"put"}, {{{gpu.data, 1}}}, {{4096}});
+    ASSERT_TRUE(range);
+    ASSERT_TRUE(range->Wait(output).at(0));
+    auto get = [&] {
+        return (*client)->BatchGetExternalRangesAsync(
+            {"get"}, {{{gpu.data, 1}}}, {{37}});
+    };
+    {
+        auto abandoned = get();
+        ASSERT_TRUE(abandoned);
+    }
+    EXPECT_EQ(gpu.data[0], 'd');
+    auto pending = get();
+    ASSERT_TRUE(pending);
+    *pending = ExternalStoreTaskGuard{};
+    EXPECT_EQ(gpu.data[0], 'd');
+    auto explicit_read = get();
+    ASSERT_TRUE(explicit_read);
+    ASSERT_TRUE(explicit_read->Wait(output).at(0));
+    EXPECT_EQ(gpu.data[0], 'g');
+    char host{};
+    for (auto* dst : {&host, gpu.data}) {
+        auto short_read = (*client)->BatchGetExternalRangesAsync(
+            {"short"}, {{{dst, 1}}}, {{37}});
+        ASSERT_TRUE(short_read);
+        auto result = short_read->Wait(output);
+        ASSERT_EQ(result.size(), 1);
+        ASSERT_FALSE(result[0]);
+        EXPECT_EQ(result[0].error(), ErrorCode::INVALID_READ);
+    }
+    auto failed = (*client)->BatchGetExternalAsync({"key"}, {{{gpu.data, 4}}});
+    ASSERT_TRUE(failed);
+    // The waiting thread may not be able to classify the pointer again.
+    gpu.visible = false;
+    gpu.fail_copy = true;
+    auto status = failed->Wait(output);
+    gpu.fail_copy = false;
+    gpu.visible = true;
+    ASSERT_FALSE(status.at(0));
+    EXPECT_EQ(status[0].error(), ErrorCode::TRANSFER_FAIL);
+
+    std::memset(gpu.data, '?', sizeof(gpu.data));
+    char prefix{};
+    auto read = (*client)->BatchGetExternalAsync(
+        {"missing", "key"},
+        {{{gpu.data, 4}}, {{&prefix, 1}, {gpu.data + 8, 4}}});
+    ASSERT_TRUE(read);
+    ExternalStoreTaskGuard guard;
+    guard = std::move(*read);
+    client.reset();
+    EXPECT_EQ(gpu.data[8], '?');
+    auto results = guard.Wait(output);
+    ASSERT_EQ(results.size(), 2);
+    EXPECT_FALSE(results[0]);
+    ASSERT_TRUE(results[1]);
+    EXPECT_EQ(std::memcmp(gpu.data, "????", 4), 0);
+    EXPECT_EQ(prefix, 'd');
+    EXPECT_EQ(std::memcmp(gpu.data + 8, "ata?", 4), 0);
 }
 
 TEST(ExternalStoreBackendTest, ClientMergesQueryResultsPerKey) {

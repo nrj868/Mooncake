@@ -101,6 +101,7 @@ class PluginExternalStoreBackend final : public ExternalStoreBackend {
         void* handle = nullptr;
         SubmitEntry submit;
         std::vector<mc_store_result> entries;
+        std::vector<size_t> capacities;
     };
     ExternalStoreCapabilities capabilities_;
     void* library_ = nullptr;
@@ -223,17 +224,10 @@ PluginExternalStoreBackend::Submit(
     if ((slices && keys.size() != slices->size()) ||
         (offsets && keys.size() != offsets->size()))
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    if (slices && !capabilities_.supports_device_memory) {
-        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
-        for (const auto& group : *slices) {
-            for (const auto& slice : group) {
-                if (slice.ptr && slice.size &&
-                    runtime.FindDeviceForPointer(slice.ptr)) {
-                    return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-                }
-            }
-        }
-    }
+    const bool read = submit == &mc_store_plugin::get_async ||
+                      submit == &mc_store_plugin::get_ranges_async;
+    auto task = std::make_unique<Task>(submit, keys.size());
+    if (read) task->capacities.resize(keys.size());
     std::vector<mc_store_object> objects;
     std::vector<mc_store_slice> descriptors;
     size_t count = 0;
@@ -250,13 +244,20 @@ PluginExternalStoreBackend::Submit(
         if (group.empty() || (offsets && (*offsets)[i].size() != group.size()))
             continue;
         const size_t start = descriptors.size();
-        for (size_t j = 0; j < group.size(); ++j)
+        constexpr auto kMaxRead =
+            static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        size_t capacity = 0;
+        for (size_t j = 0; j < group.size(); ++j) {
+            if (read && group[j].size > kMaxRead - capacity)
+                return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
+            capacity += group[j].size;
             descriptors.push_back(
                 {group[j].ptr, group[j].size, offsets ? (*offsets)[i][j] : 0});
+        }
+        if (read) task->capacities[i] = capacity;
         objects.back().slices = descriptors.data() + start;
         objects.back().slice_count = group.size();
     }
-    auto task = std::make_unique<Task>(submit, keys.size());
     if (objects.empty()) return task.release();
     const auto status = (api_->*submit)(instance_, objects.data(),
                                         objects.size(), &task->handle);
@@ -278,8 +279,8 @@ std::vector<tl::expected<void, ErrorCode>> PluginExternalStoreBackend::Wait(
             api_->wait(instance_, task->handle, task->entries.data(), count);
     }
     const bool query = task->submit == &mc_store_plugin::exists_async;
-    const bool read = task->submit == &mc_store_plugin::get_async ||
-                      task->submit == &mc_store_plugin::get_ranges_async;
+    const bool ranged = task->submit == &mc_store_plugin::get_ranges_async;
+    const bool read = ranged || task->submit == &mc_store_plugin::get_async;
     auto& sizes = query ? output.object_sizes : output.actual_sizes;
     if (query) output.exists.resize(count);
     if (query || read) sizes.resize(count);
@@ -294,6 +295,10 @@ std::vector<tl::expected<void, ErrorCode>> PluginExternalStoreBackend::Wait(
         if (!sizes.empty()) {
             if (entry.actual_size > std::numeric_limits<size_t>::max())
                 results[i] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            else if (read && (entry.actual_size > task->capacities[i] ||
+                              (ranged && entry.actual_size !=
+                                             task->capacities[i])))
+                results[i] = tl::unexpected(ErrorCode::INVALID_READ);
             else
                 sizes[i] = entry.actual_size;
         }

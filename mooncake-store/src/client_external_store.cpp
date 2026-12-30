@@ -63,15 +63,23 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchGetExternal(
     return results;
 }
 
+tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::SubmitExternalIO(
+    const std::vector<ObjectKey>& keys,
+    const std::vector<std::vector<Slice>>& slices, bool write,
+    const std::vector<std::vector<size_t>>* offsets) {
+    if (keys.empty() || (write && !external_store_backend_))
+        return ExternalStoreTaskGuard{};
+    if (!external_store_backend_)
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    return ExternalStoreTaskGuard::Submit(
+        external_store_backend_, pinned_buffer_pool_, keys, slices, write,
+        offsets);
+}
+
 tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::BatchGetExternalAsync(
     const std::vector<ObjectKey>& keys,
     const std::vector<std::vector<Slice>>& targets) {
-    if (keys.empty()) return ExternalStoreTaskGuard{};
-    if (!external_store_backend_)
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    auto submitted = external_store_backend_->BatchGetAsync(keys, targets);
-    if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
+    return SubmitExternalIO(keys, targets, /*write=*/false);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -79,13 +87,7 @@ Client::BatchGetExternalRangesAsync(
     const std::vector<ObjectKey>& keys,
     const std::vector<std::vector<Slice>>& targets,
     const std::vector<std::vector<size_t>>& source_offsets) {
-    if (keys.empty()) return ExternalStoreTaskGuard{};
-    if (!external_store_backend_)
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    auto submitted = external_store_backend_->BatchGetRangesAsync(
-        keys, targets, source_offsets);
-    if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
+    return SubmitExternalIO(keys, targets, /*write=*/false, &source_offsets);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -128,11 +130,7 @@ Client::BatchQueryExternal(const std::vector<ObjectKey>& keys) {
 tl::expected<ExternalStoreTaskGuard, ErrorCode> Client::BatchPutExternalAsync(
     const std::vector<ObjectKey>& keys,
     const std::vector<std::vector<Slice>>& sources) {
-    if (keys.empty() || !external_store_backend_)
-        return ExternalStoreTaskGuard{};
-    auto submitted = external_store_backend_->BatchPutAsync(keys, sources);
-    if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
+    return SubmitExternalIO(keys, sources, /*write=*/true);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>
@@ -140,12 +138,7 @@ Client::BatchPutExternalRangesAsync(
     const std::vector<ObjectKey>& keys,
     const std::vector<std::vector<Slice>>& sources,
     const std::vector<std::vector<size_t>>& target_offsets) {
-    if (keys.empty() || !external_store_backend_)
-        return ExternalStoreTaskGuard{};
-    auto submitted = external_store_backend_->BatchPutRangesAsync(
-        keys, sources, target_offsets);
-    if (!submitted) return tl::unexpected(submitted.error());
-    return ExternalStoreTaskGuard(external_store_backend_, *submitted);
+    return SubmitExternalIO(keys, sources, /*write=*/true, &target_offsets);
 }
 
 tl::expected<ExternalStoreTaskGuard, ErrorCode>

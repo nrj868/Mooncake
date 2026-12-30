@@ -13,6 +13,8 @@
 
 namespace mooncake {
 
+class PinnedBufferPool;
+
 struct ExternalStoreCapabilities {
     bool supports_device_memory = false;
     bool supports_range_read = false;
@@ -25,6 +27,7 @@ struct ExternalStoreCapabilities {
  * Async submissions return a task handle on acceptance, not completion.
  * Consume each accepted handle once with Wait. Source and target memory must
  * remain valid until Wait returns. Operation outputs are supplied to Wait.
+ * Callers must provide memory supported by the backend's capabilities.
  */
 class ExternalStoreBackend {
    public:
@@ -164,12 +167,12 @@ CreateExternalStoreBackend(const std::string& type,
                            const TenantId& tenant);
 
 /**
- * @brief Owns an accepted backend task and waits on destruction if still
- * pending.
+ * @brief Owns an accepted task. Only explicit Wait copies staged reads to
+ * the device. Destruction and move assignment drain pending backend I/O.
  */
 class ExternalStoreTaskGuard {
    public:
-    ExternalStoreTaskGuard() = default;
+    ExternalStoreTaskGuard();
 
     /**
      * @brief Keeps the backend object alive until the task is consumed.
@@ -187,6 +190,13 @@ class ExternalStoreTaskGuard {
 
     explicit operator bool() const { return task_.has_value(); }
 
+    static tl::expected<ExternalStoreTaskGuard, ErrorCode> Submit(
+        std::shared_ptr<ExternalStoreBackend> backend,
+        const std::shared_ptr<PinnedBufferPool>& pool,
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& slices, bool write,
+        const std::vector<std::vector<size_t>>* offsets = nullptr);
+
     /**
      * @brief Waits for completion and consumes the task.
      * @param output Operation results supplied to the backend Wait.
@@ -197,6 +207,9 @@ class ExternalStoreTaskGuard {
         ExternalStoreBackend::TaskOutput& output);
 
    private:
+    struct Staging;
+    void Drain() noexcept;
+    std::unique_ptr<Staging> staging_;
     std::shared_ptr<ExternalStoreBackend> backend_;
     std::optional<ExternalStoreBackend::TaskHandle> task_;
 };
