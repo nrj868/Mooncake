@@ -42,6 +42,9 @@ mc_store_string View(const std::string& value) {
 
 class PluginExternalStoreBackend final : public ExternalStoreBackend {
    public:
+    ExternalStoreCapabilities Capabilities() const override {
+        return capabilities_;
+    }
     ~PluginExternalStoreBackend() override { (void)Shutdown(); }
     tl::expected<void, ErrorCode> Init(const Options& options,
                                        const TenantId& tenant) override;
@@ -68,6 +71,8 @@ class PluginExternalStoreBackend final : public ExternalStoreBackend {
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& targets,
         const std::vector<std::vector<size_t>>& source_offsets) override {
+        if (!capabilities_.supports_range_read)
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
         return Submit(&mc_store_plugin::get_ranges_async, keys, &targets,
                       &source_offsets);
     }
@@ -75,6 +80,8 @@ class PluginExternalStoreBackend final : public ExternalStoreBackend {
         const std::vector<ObjectKey>& keys,
         const std::vector<std::vector<Slice>>& sources,
         const std::vector<std::vector<size_t>>& target_offsets) override {
+        if (!capabilities_.supports_range_write)
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
         return Submit(&mc_store_plugin::put_ranges_async, keys, &sources,
                       &target_offsets);
     }
@@ -95,6 +102,7 @@ class PluginExternalStoreBackend final : public ExternalStoreBackend {
         SubmitEntry submit;
         std::vector<mc_store_result> entries;
     };
+    ExternalStoreCapabilities capabilities_;
     void* library_ = nullptr;
     const mc_store_plugin* api_ = nullptr;
     void* instance_ = nullptr;
@@ -123,17 +131,32 @@ tl::expected<void, ErrorCode> PluginExternalStoreBackend::Init(
         LOG(ERROR) << "Cannot load " << plugin_path << ": " << dlerror();
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    auto get_api = reinterpret_cast<decltype(&mooncake_external_store_get_api)>(
-        dlsym(library_, "mooncake_external_store_get_api"));
+    auto get_api =
+        reinterpret_cast<decltype(&mooncake_external_store_get_api)>(
+            dlsym(library_, "mooncake_external_store_get_api"));
     if (!get_api) {
         LOG(ERROR) << plugin_path << ": " << dlerror();
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     const auto* api = get_api();
-    if (!api || !api->create || !api->destroy || !api->register_memory ||
-        !api->unregister_memory || !api->exists_async || !api->get_async ||
-        !api->get_ranges_async || !api->put_async || !api->put_ranges_async ||
-        !api->remove_async || !api->wait) {
+    constexpr size_t minimum_size =
+        offsetof(mc_store_plugin, wait) + sizeof(mc_store_plugin::wait);
+    if (!api || api->abi_version != MC_STORE_ABI_VERSION ||
+        api->struct_size < minimum_size) {
+        LOG(ERROR) << plugin_path << " requires external store plugin ABI v1";
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    const auto flags = api->capabilities;
+    capabilities_ = {
+        .supports_device_memory = (flags & MC_STORE_CAP_DEVICE_MEMORY) != 0,
+        .supports_range_read = (flags & MC_STORE_CAP_RANGE_READ) != 0,
+        .supports_range_write = (flags & MC_STORE_CAP_RANGE_WRITE) != 0,
+    };
+    if (!api->create || !api->destroy || !api->exists_async ||
+        !api->get_async || !api->put_async || !api->remove_async ||
+        !api->wait || (!api->register_memory != !api->unregister_memory) ||
+        (capabilities_.supports_range_read && !api->get_ranges_async) ||
+        (capabilities_.supports_range_write && !api->put_ranges_async)) {
         LOG(ERROR) << plugin_path << " has an incomplete external store API";
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
@@ -168,9 +191,11 @@ tl::expected<void, ErrorCode> PluginExternalStoreBackend::RegisterMemory(
     void* addr, size_t size, const std::string& /*location*/) {
     if (!instance_)
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    if (!api_->register_memory) return {};
     device::PointerInfo info;
     auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
     auto device = runtime.FindDeviceForPointer(addr, &info);
+    if (device && !capabilities_.supports_device_memory) return {};
     return Checked(api_->register_memory(
         instance_, addr, size, device ? MC_STORE_DEVICE : MC_STORE_HOST,
         info.device_id));
@@ -180,6 +205,11 @@ tl::expected<void, ErrorCode> PluginExternalStoreBackend::UnregisterMemory(
     void* addr) {
     if (!instance_)
         return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    if (!api_->unregister_memory) return {};
+    if (!capabilities_.supports_device_memory) {
+        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+        if (runtime.FindDeviceForPointer(addr)) return {};
+    }
     return Checked(api_->unregister_memory(instance_, addr));
 }
 
@@ -193,6 +223,17 @@ PluginExternalStoreBackend::Submit(
     if ((slices && keys.size() != slices->size()) ||
         (offsets && keys.size() != offsets->size()))
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (slices && !capabilities_.supports_device_memory) {
+        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (const auto& group : *slices) {
+            for (const auto& slice : group) {
+                if (slice.ptr && slice.size &&
+                    runtime.FindDeviceForPointer(slice.ptr)) {
+                    return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+                }
+            }
+        }
+    }
     std::vector<mc_store_object> objects;
     std::vector<mc_store_slice> descriptors;
     size_t count = 0;
